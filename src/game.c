@@ -1,5 +1,6 @@
 #include "game.h"
 #include "gameabi.h"
+#include "audio.h"
 #include "memmap.h"
 #include "mmu.h"
 #include "asset.h"
@@ -9,6 +10,7 @@
 #include "timer.h"
 #include "mbx.h"
 #include "nand.h"
+#include "bt.h"
 #include "../runtime/storage/mount.h"
 #include "../runtime/storage/disk.h"
 #include "../runtime/storage/partition.h"
@@ -262,6 +264,16 @@ static const void *volume_handoff;
 static const void *g_nand_volume_handoff(void) { return volume_handoff; }
 
 static unsigned game_touch_max_seen(void) { return touch_max_seen; }
+static int game_temperature_c(void) {   /* v31: PMU 0x3c/0x3d (buttons.c read_temp), once a second */
+    static uint32_t at; static int have, cached = -1000;
+    if (have && USEC - at < 1000000u) return cached;
+    at = USEC; have = 1;
+    int lo = input_pmu_read(0x3c), hi = input_pmu_read(0x3d);
+    int r = hi << 2 | ((lo >> 2) & 3);
+    /* the formula is buttons.c's model, unconfirmed on the device; 0 (seen on a nano 7) = no reading */
+    cached = lo < 0 || hi < 0 || r == 0 ? -1000 : (r - 500) * 4 / 5;
+    return cached;
+}
 
 static const struct nanoos_api api = {
     NGAME_ABI, NGAME_API_VERSION << 16 | (NANOOS_MMU ? NGAME_API_MMU : 0),
@@ -297,6 +309,9 @@ static const struct nanoos_api api = {
     g_nand_read_ppn_direct, g_nand_volume_handoff,
     mbx_set_scene_reg,
     (int (*)(struct ngame_touch_contact *, unsigned))touch_get_contacts, game_touch_max_seen,
+    bt_hci_open, bt_hci_read, bt_hci_write, bt_hci_baud, bt_hci_close,
+    audio_play_pcm, audio_stop, audio_service, audio_position,
+    game_temperature_c,
 };
 
 static int outside(uint32_t a, uint32_t n, uint32_t lo, uint32_t hi) {
@@ -490,6 +505,7 @@ int game_boot(void) {
     return 1;
 }
 
+volatile unsigned rpt_game_running;
 void game_run(void) {
     const struct ngame_hdr *g = game;
     if (!g) return;
@@ -498,6 +514,8 @@ void game_run(void) {
     dcache_clean_all();
     __asm__ volatile("mcr p15, 0, %0, c7, c5, 0\n mcr p15, 0, %0, c7, c5, 6\n dsb sy\n isb"
                      :: "r"(0) : "memory");
+    rpt_game_running = 1;
     ((int (*)(const struct nanoos_api *))g->entry)(&api);
+    rpt_game_running = 0;
     mbx_fiq_disarm();   /* the game may return with the FIFO feeder armed */
 }

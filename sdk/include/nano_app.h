@@ -37,6 +37,20 @@ uint32_t nano_app_usec(void);
 /* Clean CPU D-cache to DRAM. */
 void nano_app_dcache_clean(void);
 
+/* Audio (kernel API v30). The app owns a ring of 16-bit PCM (mono, or interleaved stereo) that
+ * the kernel plays in a loop at `rate` Hz (resampled to the codec's 44.1 kHz) until stopped. A
+ * mixer writes ahead of nano_app_audio_position() (the frame the next DMA pass reads) and calls
+ * nano_app_audio_service() at least every ~40 ms (every frame); a longer gap restarts the stream.
+ * The ring must be at least a few DMA passes long (0.25 s or more). Returns 0 when the kernel
+ * has no audio API. */
+int nano_app_audio_start(const int16_t *ring, uint32_t frames, uint32_t rate, int stereo);
+uint32_t nano_app_audio_position(void);
+/* The PMU's temperature in degrees C (kernel API v31; read at most once a second), -1000 if
+ * unknown (older kernel, PMU silent). */
+int nano_app_temperature_c(void);
+void nano_app_audio_service(void);
+void nano_app_audio_stop(void);
+
 /* Screen orientation. Call before eglCreateWindowSurface. LANDSCAPE: the EGL window is
  * 432x240 (home button on the right), LANDSCAPE_LEFT: home button on the left. Touch
  * coordinates from nano_app_poll_input follow the orientation (top-left origin). */

@@ -64,6 +64,7 @@
  * words (FM radio pins, not I2C1), the i2 layout changed (input.h) and
  * "ib" = input.c's boot I2C1 log (input_i2c_recover). */
 #define POLL_US 8000u
+#define DRAIN_MAX 16u           /* further reports read in one poll (touch_poll) */
 #define BYTE_US 500u
 #define FETCH_MAX 112u          /* 5 contacts: 2 + 0x12 + 5 * 16 payload bytes + header */
 #define TRIES 5u               /* RetailOS: 5, 1 ms apart */
@@ -85,6 +86,9 @@ unsigned touch_max_seen;
 uint32_t touch_extra[TOUCH_EXTRA];
 static uint32_t last, ctrl0;
 static unsigned idle, force, blind_left;
+/* per contact slot: down but not yet handed to the game (fresh), and lifted before that (the
+ * game still gets it once, touch_get_contacts) */
+static uint8_t fresh[TOUCH_MAX], lifted[TOUCH_MAX];
 unsigned touch_fast = 1;
 /* R84 "ct" counters: query timeout, all-zero reply, L 0 with a header,
  * bad sum, bad L, fetch timeout, bad fetch, report, ATN-low polls, ATN-low
@@ -156,9 +160,13 @@ static int read_once(unsigned blind) {
                 if (touch_contacts[j].state && touch_contacts[j].id == id) k = (int)j;
                 else if (!touch_contacts[j].state && f < 0) f = (int)j;
             }
-            if (st >= TOUCH_UP) { if (k >= 0) touch_contacts[k].state = 0; continue; }
-            if (k < 0) k = f;
+            if (st >= TOUCH_UP) {
+                if (k >= 0) { if (fresh[k]) lifted[k] = 1; else touch_contacts[k].state = 0; }
+                continue;
+            }
+            if (k < 0) { k = f; if (k >= 0) fresh[k] = 1; }
             if (k < 0) continue;
+            lifted[k] = 0;
             touch_contacts[k].id = id;
             touch_contacts[k].x = cy;
             touch_contacts[k].y = LCD_PANEL_WIDTH - 1 - cx;
@@ -238,6 +246,7 @@ void touch_window(const char *title, int (*step)(void)) {
     }
 }
 void touch_report(void) {
+    if (rpt_game_running) return;   /* the mailbox is game memory now (report.h) */
     volatile struct rpt_hdr *h = RPT_HDR;
     unsigned s = 4;
     if (h->magic[0] != RPT_MAGIC0 || h->magic[1] != RPT_MAGIC1 ||
@@ -289,7 +298,7 @@ void touch_start(void) {
     touch.errors = r < 0;   /* a failed first query shows as ERR */
     touch.reports = 0;
     touch.state = 0;
-    for (unsigned j = 0; j < TOUCH_MAX; ++j) touch_contacts[j].state = 0;
+    for (unsigned j = 0; j < TOUCH_MAX; ++j) touch_contacts[j].state = fresh[j] = lifted[j] = 0;
     last = USEC;
 }
 void touch_init(void) {
@@ -312,6 +321,12 @@ int touch_poll(void) {
     else if (!force && !touch_fast && (++idle & 15)) return 0;
     int r = read_one(!hi);
     if (!hi && !r) ++cnt[C_ATNIDLE];
+    /* The panel queues a report per sample (~100 Hz while a finger moves); one read per poll
+     * fell behind and every move and lift arrived late. Read what waits now: all of it for a
+     * game (touch_get_contacts keeps a short tap for it), up to the next down or lift
+     * otherwise (main.c's gestures read touch.state per poll). */
+    for (unsigned k = 0; r > 0 && k < DRAIN_MAX && (rpt_game_running || touch.state == TOUCH_MOVE); ++k)
+        if (read_one(0) <= 0) break;
     /* R84 again at 1, 2, 4, 8.. reports or errors */
     unsigned n = r > 0 ? touch.reports : r < 0 ? ++touch.errors : 3;
     if (TOUCH_DIAG && !force && !(n & (n - 1))) touch_report();
@@ -350,6 +365,10 @@ int touch_lines(int x, int y, int dy) {
 int touch_get_contacts(struct touch_contact *out, unsigned max) {
     unsigned n = 0;
     for (unsigned j = 0; j < TOUCH_MAX && n < max; ++j)
-        if (touch_contacts[j].state) out[n++] = touch_contacts[j];
+        if (touch_contacts[j].state) {
+            out[n++] = touch_contacts[j];
+            fresh[j] = 0;
+            if (lifted[j]) lifted[j] = 0, touch_contacts[j].state = 0;   /* a tap shorter than a frame: seen once, gone next call */
+        }
     return (int)n;
 }

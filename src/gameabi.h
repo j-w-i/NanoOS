@@ -136,7 +136,7 @@
  * their order; a v13 game checks NGAME_API_TABLE(api)>=13. */
 /* v15 adds nand_read_words variant 8 (stock 3072-byte boot reader).
  * No table fields move; existing variants keep their numeric values. */
-#define NGAME_API_VERSION 28u   /* v28: MM_GAME_GPU_ALIAS cached alias of the game GPU arena (memmap.h); no new table fields */
+#define NGAME_API_VERSION 31u   /* v31: temperature_c (PMU die temperature); v30: audio output (audio_*); v29: raw Bluetooth HCI (bt_hci_*) for app-side host stacks; v28: MM_GAME_GPU_ALIAS (memmap.h) */
 #define NGAME_API_TABLE(api) (((api)->flags >> 16) & 0xffu)
 /* The first 32 bytes of game.bin (game/mkgame.py fills size and crc). */
 struct ngame_hdr {
@@ -519,5 +519,33 @@ struct nanoos_api {
     int (*touch_contacts)(struct ngame_touch_contact *out, unsigned max);
     /* v27: the most contacts any one panel report has carried since boot (diagnostic) */
     unsigned (*touch_max_seen)(void);
+    /* v29: raw Bluetooth HCI (H4 over the BCM2076's UART1) for an app-side
+     * host stack such as netbt (Bluetooth PAN). bt_hci_open(): power-up,
+     * patchram, HCI Reset as the kernel's own bring-up, then the kernel stops
+     * using HCI: 1 ready, 0 in progress (call again), -1 failed. read/write
+     * move raw H4 bytes, non-blocking. bt_hci_baud(): after the controller
+     * acknowledged vendor command 0xFC18, set the host UART: returns the rate
+     * set, 0 if not reachable within 2 %. bt_hci_close(): controller off.
+     * A v29 app checks NGAME_API_TABLE(api) >= 29. */
+    int (*bt_hci_open)(void);
+    unsigned (*bt_hci_read)(uint8_t *buf, unsigned max);
+    unsigned (*bt_hci_write)(const uint8_t *p, unsigned n);
+    uint32_t (*bt_hci_baud)(uint32_t baud);
+    void (*bt_hci_close)(void);
+    /* v30: audio out through the codec at 44.1 kHz stereo (audio.c). audio_play_pcm plays 16-bit
+     * PCM at `rate` Hz (| AUDIO_STEREO 0x80000000 for interleaved L/R, | AUDIO_LOOP 0x40000000 to
+     * play the buffer as a ring until audio_stop); the buffer stays the game's and must stay
+     * mapped. audio_service keeps the DMA fed: call it at least every ~40 ms (two 46 ms passes
+     * are queued; a late call restarts the stream and counts an underrun). audio_position is the
+     * source frame the next pass reads (in a ring: 0..len-1), for a mixer writing ahead. */
+    int (*audio_play_pcm)(const void *pcm, uint32_t len_bytes, uint32_t rate);
+    void (*audio_stop)(void);
+    void (*audio_service)(void);
+    uint32_t (*audio_position)(void);
+    /* v31: the PMU's temperature in degrees C (registers 0x3c/0x3d, as the Drivers page shows it),
+     * read at most once a second (cached between); -1000 when the PMU did not answer or reads 0
+     * (a nano 7 does: the registers are the model's, unconfirmed on this device). For apps
+     * that pace themselves by heat and for soak tests. A v31 game checks NGAME_API_TABLE >= 31. */
+    int (*temperature_c)(void);
 };
 #endif

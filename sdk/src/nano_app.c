@@ -172,3 +172,19 @@ int nano_app_home_pressed(void) {
 void nano_app_gfx_stats(uint32_t *frames, uint32_t *software_frames, uint32_t *fault) {
     gl2_egl_stats(frames, software_frames, fault);
 }
+
+/* ---- audio (API v30) ---------------------------------------------------------------------------- */
+#define NANO_AUDIO_STEREO 0x80000000u
+#define NANO_AUDIO_LOOP 0x40000000u
+static int audio_api(void) { return g_api && NGAME_API_TABLE(g_api) >= 30 && g_api->audio_play_pcm; }
+int nano_app_audio_start(const int16_t *ring, uint32_t frames, uint32_t rate, int stereo) {
+    if (!audio_api() || !ring || !frames || !rate) return 0;
+    nano_app_dcache_clean();   /* the DMA reads DRAM */
+    return g_api->audio_play_pcm(ring, frames * (stereo ? 4u : 2u), rate | NANO_AUDIO_LOOP | (stereo ? NANO_AUDIO_STEREO : 0u));
+}
+uint32_t nano_app_audio_position(void) { return audio_api() ? g_api->audio_position() : 0; }
+int nano_app_temperature_c(void) {
+    return g_api && NGAME_API_TABLE(g_api) >= 31 && g_api->temperature_c ? g_api->temperature_c() : -1000;
+}
+void nano_app_audio_service(void) { if (audio_api()) g_api->audio_service(); }
+void nano_app_audio_stop(void) { if (audio_api()) g_api->audio_stop(); }

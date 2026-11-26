@@ -8,6 +8,8 @@
  * queued so far (stuck at 2048 for a 22.05 kHz source = no DMA request). */
 #define AUDIO_RATE 44100u        /* I2S0 output: the codec as RetailOS set it */
 #define AUDIO_STEREO 0x80000000u /* rate flag: interleaved L/R source */
+#define AUDIO_LOOP 0x40000000u   /* rate flag: play the buffer as a ring until audio_stop (a game's mixer
+                                  * writes ahead of audio_position) */
 #define AUDIO_NREG 11u
 struct audio_state {
     int id[AUDIO_NREG];
@@ -26,4 +28,5 @@ void audio_init(void);          /* probe, play the pack's test.pcm, log R82 */
 int audio_play_pcm(const void *pcm, uint32_t len, uint32_t rate);
 void audio_service(void);
 void audio_stop(void);
+uint32_t audio_position(void);  /* source frame the next pass reads (wraps in a ring) */
 #endif

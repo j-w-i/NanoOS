@@ -29,6 +29,10 @@ struct rpt_hdr {
     uint32_t hdr_sum;         /* rpt_sum() of everything above */
 };
 #define RPT_HDR ((volatile struct rpt_hdr *)RPT_BASE)
+/* Nonzero while a game runs (game.c game_run). The mailbox lies in MM_GAME_HEAP, which the game
+ * then owns (the SDK heap hands it out: Clash of Clans' guest memory covered it), so kernel code a
+ * game can reach (touch_poll, bt_hci_*) writes no report meanwhile. */
+extern volatile unsigned rpt_game_running;
 #define RPT_SLOT(i) ((char *)(RPT_BASE + RPT_DATA + (i) * RPT_SLOT_SIZE))
 /* FNV-1a */
 static inline uint32_t rpt_sum(const volatile void *p, uint32_t n) {

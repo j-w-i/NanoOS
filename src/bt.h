@@ -10,7 +10,8 @@ enum { BT_PH_NONE, BT_PH_MASK, BT_PH_PAGE, BT_PH_KEY, BT_PH_IO, BT_PH_CONFIRM, B
        BT_PH_ENCRYPT, BT_PH_CTRL, BT_PH_CTRL_CFG, BT_PH_INTR, BT_PH_INTR_CFG };
 enum { BT_OFF, BT_RESET, BT_PATCH, BT_VER, BT_SSP, BT_INQ, BT_CONNECT, BT_AUTH,
        BT_CTRL, BT_INTR, BT_HID, BT_ERR, BT_READY,
-       BT_PMU /* only as bt.failed: power_up's PMU step failed, no HCI */ };
+       BT_PMU /* only as bt.failed: power_up's PMU step failed, no HCI */,
+       BT_RAW /* v29: bring-up done, HCI handed to the app (bt_hci_*) */ };
 /* Gamepad state, the same for every pad (bt.c maps each report format):
  * sticks -127..127 (ly -127 = up), buttons PAD_* */
 struct bt_pad { int8_t lx, ly; uint32_t buttons; };
@@ -89,4 +90,17 @@ void bt_disconnect(void);
 const char *bt_name(const uint8_t *a);
 int bt_pad_state(struct bt_pad *p);   /* *p = the pad, 1 while connected */
 void bt_line(void);      /* the Drivers page line, into fmt's buffer */
+/* v29 raw HCI for an app-side host stack (netbt, Bluetooth PAN). open:
+ * power-up + patchram + HCI Reset exactly as bt_start, then the kernel
+ * stops talking HCI (BT_RAW): 1 ready, 0 still bringing up (call again),
+ * -1 failed (bt.failed/status say where). read/write: the raw H4 byte
+ * stream, non-blocking (bytes moved). baud: set the host UART to a new
+ * rate after the controller accepted it (vendor command 0xFC18 answered):
+ * returns the rate set, 0 if the clock cannot make it within 2%. close:
+ * controller off, as bt_power(0). */
+int bt_hci_open(void);
+unsigned bt_hci_read(uint8_t *buf, unsigned max);
+unsigned bt_hci_write(const uint8_t *p, unsigned n);
+uint32_t bt_hci_baud(uint32_t baud);
+void bt_hci_close(void);
 #endif

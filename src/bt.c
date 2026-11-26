@@ -105,6 +105,8 @@ static uint32_t retry_t0;
 /* Bluetooth Central: 0 automatic (first gamepad / BT_PAD_ADDR), 1 list
  * every device, 2 page target */
 static uint8_t central, target[6];
+/* v29: the app owns HCI once the bring-up's last Reset completes */
+static uint8_t raw;
 struct bt_dev bt_devs[BT_DEVS];
 unsigned bt_ndev;
 /* per channel (0 control, 1 interrupt): remote CID, opened, config done
@@ -467,6 +469,9 @@ static void event(const uint8_t *p, unsigned n) {
             tx(patch, 3u + patch[2]);           /* opcode, length, data */
             patch += 3u + patch[2];
             step(BT_PATCH);
+        } else if (op == 0x0c03 && bt.step == BT_RESET && raw) {
+            step(BT_RAW);                       /* v29: hand HCI to the app */
+            report();
         } else if (op == 0x0c03 && bt.step == BT_RESET) {
             hci_cmd(0x1001, 0, 0);              /* Read_Local_Version */
             step(BT_VER);
@@ -821,6 +826,7 @@ static const uint32_t dump[][2] = {
     {0x3cf00100u, 6}, {0x3c500010u, 2}, {0x0890c884u, 2}, {(uint32_t)rxlog, 12},
 };
 static void report(void) {
+    if (rpt_game_running) return;   /* the mailbox is game memory now (report.h) */
     volatile struct rpt_hdr *h = RPT_HDR;
     unsigned s = 4;
     if (!rpt_valid()) {
@@ -883,7 +889,7 @@ void bt_start(void) {
     reset_cmd();
 }
 void bt_service(void) {
-    if (bt.step == BT_OFF || bt.step == BT_ERR) return;
+    if (bt.step == BT_OFF || bt.step == BT_ERR || bt.step == BT_RAW) return;
     for (unsigned n = 0; n < RX_BUDGET && (UART(0x10) & 1); ++n) {
         uint8_t b = (uint8_t)UART(0x24);
         if (bt.rxn < sizeof rxlog) ((uint8_t *)rxlog)[bt.rxn] = b;
@@ -960,8 +966,9 @@ void bt_connect(const uint8_t *a) {
     central_go(2);
 }
 void bt_power(int on) {
-    if (on) { bt_scan(); return; }
+    if (on) { raw = 0; bt_scan(); return; }
     if (bt.step == BT_OFF) return;
+    raw = 0;
     bt_disconnect();
     pmu_set(0x4b, 0x09, &bt.pmu[1][2]);         /* reset held (16 tries at most) */
     pin(70, 0xe);                               /* BT_WAKE low */
@@ -976,8 +983,9 @@ const char *bt_phase_name(unsigned ph) {
 }
 const char *bt_step_name(unsigned s) {
     static const char *const names[] = {"off", "reset", "patch", "ver", "ssp", "inq",
-                                         "conn", "auth", "ctrl", "intr", "hid up", "ERR", "ready", "pmu"};
-    return s < 14 ? names[s] : "?";
+                                         "conn", "auth", "ctrl", "intr", "hid up", "ERR", "ready", "pmu",
+                                         "raw"};
+    return s < 15 ? names[s] : "?";
 }
 /* NAME STATUS details:
  *   pad up:  BT OK PAD ok <mac> rep N
@@ -1014,4 +1022,50 @@ void bt_line(void) {
         fmt_str(" id "); fmt_hex(bus[33] & 0x3ff, 3);
         fmt_str(" S "); fmt_hex(bus[24], 2);
     }
+}
+
+/* ---- v29: raw HCI for an app-side host stack (bt.h) ----
+ * The kernel keeps what only it knows (PMU power, BT_WAKE, pin mux, the
+ * patchram replay from RetailOS's DRAM copy); the app's stack starts with
+ * its own HCI Reset, which keeps the patch. UART PIO, non-blocking: RX is
+ * paced by RTS/CTS auto flow control (UMCON 0x11), so a slow reader only
+ * slows the link, it loses nothing. */
+int bt_hci_open(void) {
+    if (bt.step == BT_RAW) return 1;
+    if (raw && bt.step == BT_ERR) return -1;    /* bt_hci_close, then open again to retry */
+    if (!raw || bt.step == BT_OFF) {
+        if (bt.step != BT_OFF && bt.step != BT_ERR) bt_power(0);   /* HID host up: restart it raw */
+        raw = 1;
+        central = 0;
+        bt_start();
+    }
+    bt_service();
+    return bt.step == BT_RAW ? 1 : bt.step == BT_ERR ? -1 : 0;
+}
+unsigned bt_hci_read(uint8_t *buf, unsigned max) {
+    unsigned n = 0;
+    if (bt.step != BT_RAW) return 0;
+    while (n < max && (UART(0x10) & 1)) buf[n++] = (uint8_t)UART(0x24);
+    bt.rxn += n;
+    return n;
+}
+unsigned bt_hci_write(const uint8_t *p, unsigned n) {
+    unsigned k = 0;
+    if (bt.step != BT_RAW) return 0;
+    while (k < n && !(UART(0x18) & 0x200u)) UART(0x20) = p[k++];
+    return k;
+}
+uint32_t bt_hci_baud(uint32_t baud) {
+    uint32_t khz = uart_khz();
+    if (bt.step != BT_RAW || !khz || !baud) return 0;
+    uint32_t div = (khz * 1000u + 8u * baud) / (16u * baud);   /* rounded divisor + 1 */
+    if (!div) return 0;
+    uint32_t got = khz * 1000u / (16u * div);
+    if ((got > baud ? got - baud : baud - got) * 50u > baud) return 0;   /* > 2 % off */
+    UART(0x28) = clk[1] = div - 1;
+    return got;
+}
+void bt_hci_close(void) {
+    if (bt.step == BT_RAW) bt.step = BT_READY;  /* no link the kernel knows of */
+    bt_power(0);
 }

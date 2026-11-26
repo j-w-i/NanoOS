@@ -59,7 +59,7 @@ struct audio_state audio;
 static int16_t out[2][PASS * 2] MM_DMA_BUF, hush[HUSH] MM_DMA_BUF;
 static volatile struct lli d[2] MM_DMA_BUF;
 static const int16_t *pcm;
-static uint32_t frames, acc, rate, stereo;
+static uint32_t frames, acc, rate, stereo, loop;
 static unsigned cur;            /* descriptor playing */
 /* codec registers read: ID area, power (6, 7), rate (f), mute (220),
  * volume (227, 229), 2f */
@@ -94,11 +94,12 @@ static void regs(void) {
 /* pass i has started: queue the next one behind it, d[i] becomes the stop */
 static void advance(unsigned i) {
     volatile struct lli *k = &d[i ^ 1u], *c = &d[i];
-    if (audio.frames < frames) {
+    if (loop || audio.frames < frames) {
         int16_t *o = out[i ^ 1u];
         uint32_t pos = audio.frames, a = acc;
         for (unsigned f = 0; f < PASS; ++f, o += 2) {   /* 44.1 kHz stereo */
             int16_t l = 0, r = 0;
+            if (loop && pos >= frames) pos -= frames;   /* a ring: wrap */
             if (pos < frames) {
                 const int16_t *s = pcm + (pos << stereo);
                 l = s[0]; r = s[stereo];
@@ -140,10 +141,28 @@ static void start(void) {
     I2S(0x08) |= 6u;            /* TX on */
     audio.playing = 1;
 }
+/* Codec probe and play mode (mode 4 RMWs). Once per boot: audio_init on the drivers page, or the
+ * first audio_play_pcm of a game (the NAND-boot path starts the game before any driver page). */
+static unsigned codec_done;
+static void codec_up(void) {
+    int v = 0;
+    for (unsigned r = 0; r < AUDIO_NREG; ++r)
+        audio.id[r] = v = v < 0 ? -1 : xfer(creg[r], 0x6d, 0);
+    audio.w = audio.passes = audio.under = 0;
+    for (unsigned i = 0; v >= 0 && v != 0xff && i < sizeof play / 4; ++i) {
+        unsigned reg = play[i] >> 16, m = play[i] >> 8 & 0xff;
+        int o = m == 0xff ? 0 : xfer(reg, 0x6d, 0);
+        if (o < 0 || xfer(reg, 0x6c, ((unsigned)o & ~m) | (play[i] & m)) < 0) break;
+        ++audio.w;
+    }
+    codec_done = 1;
+}
 int audio_play_pcm(const void *p, uint32_t len, uint32_t r) {
-    uint32_t st = r >> 31;
-    r &= ~AUDIO_STEREO;
-    if (!p || ((uint32_t)p & 1) || !r) return 0;
+    if (!codec_done) codec_up();
+    uint32_t st = r >> 31, lp = (r & AUDIO_LOOP) != 0;
+    r &= ~(AUDIO_STEREO | AUDIO_LOOP);
+    if (!p || ((uint32_t)p & 1) || !r || !len) return 0;
+    loop = lp;
     pcm = p;
     frames = len >> (1 + st);
     stereo = st;
@@ -162,11 +181,12 @@ void audio_service(void) {
     unsigned i = nx == (uint32_t)&d[1] ? 0 : nx == (uint32_t)&d[0] ? 1 : 2;
     if (on) {
         if (i < 2 && i != cur) advance(i);
-    } else if (audio.frames < frames) {
+    } else if (loop || audio.frames < frames) {
         ++audio.under;
         start();
     } else audio.playing = 0;
 }
+uint32_t audio_position(void) { return loop && audio.frames >= frames ? audio.frames - frames : audio.frames; }
 void audio_init(void) {
     volatile struct rpt_hdr *h = RPT_HDR;
     unsigned s = 4;
@@ -176,16 +196,7 @@ void audio_init(void) {
     fmt_end = p0 + 4096;
     fmt_str("R82 audio v4"); fmt_line(0, 0, 0);
     regs();
-    int v = 0;
-    for (unsigned r = 0; r < AUDIO_NREG; ++r)
-        audio.id[r] = v = v < 0 ? -1 : xfer(creg[r], 0x6d, 0);
-    audio.w = audio.passes = audio.under = 0;
-    for (unsigned i = 0; v >= 0 && v != 0xff && i < sizeof play / 4; ++i) {
-        unsigned reg = play[i] >> 16, m = play[i] >> 8 & 0xff;
-        int o = m == 0xff ? 0 : xfer(reg, 0x6d, 0);
-        if (o < 0 || xfer(reg, 0x6c, ((unsigned)o & ~m) | (play[i] & m)) < 0) break;
-        ++audio.w;
-    }
+    codec_up();
     /* codec regs (creg order), play writes */
     hexes((const volatile uint32_t *)audio.id, 6);
     hexes((const volatile uint32_t *)audio.id + 6, 6);
