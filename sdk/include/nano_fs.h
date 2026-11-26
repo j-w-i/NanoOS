@@ -36,6 +36,17 @@ void nano_fs_close(nano_file_t *f);
 /* Convenience: read entire file into a malloc'd buffer (+1 NUL byte). Caller frees. */
 void *nano_fs_read_all(const char *path, uint32_t *out_size);
 
+/* One small save per game (runtime/storage save.h): a two-slot, power-safe envelope inside an
+ * existing 32 KiB regular file. The file must already exist (create it zero-filled from the host
+ * in Disk Mode); nothing is ever allocated on the iPod. game_id is nonzero and identifies the game;
+ * a different schema reads as empty. Payloads are at most NANO_FS_SAVE_MAX bytes.
+ * open: 0 = has a save, 1 = empty (prepared, no save yet), < 0 = missing, wrong size or error.
+ * load: 0 with *len set, < 0 on error or when empty. store: 0 after a verified write (~20 ms). */
+#define NANO_FS_SAVE_MAX 16320u
+int nano_fs_save_open(const char *path, uint32_t game_id, uint32_t schema);
+int nano_fs_save_load(void *buf, uint32_t cap, uint32_t *len);
+int nano_fs_save_store(const void *buf, uint32_t len);
+
 #ifdef __cplusplus
 }
 #endif

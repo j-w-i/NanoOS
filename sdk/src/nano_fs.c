@@ -4,11 +4,16 @@
 #include "storage/nano_game.h"
 #include <stdlib.h>
 
-/* Place ns_game (~1.5 MiB) in MM_GAME_HEAP, clear of report mailbox/mirrors. */
-static struct ns_game *const g_ns_game = (struct ns_game *)(uintptr_t)(MM_GAME_HEAP + 0x00400000u);
+/* ns_game (~1.6 MiB) at the bottom of MM_GAME_HEAP (nano_heap.h NANO_FS_STATE_*): the rest of
+ * the window, up to 0x0b000000, is one heap region. It used to sit at +0x00400000, splitting the
+ * window into 4 MiB and 10 MiB regions, so no allocation could exceed 10 MiB (Clash of Clans'
+ * guest memory ran out in battles). The kernel's mount handoff (handoff.h, 0x0a5c0000) lies in
+ * that heap region now: nano_fs_mount reads it before an app allocates anything big. */
+#include "nano_heap_layout.h"
+static struct ns_game *const g_ns_game = (struct ns_game *)(uintptr_t)NANO_FS_STATE_ADDR;
 #include "handoff.h"
-_Static_assert(MM_GAME_HEAP + 0x00400000u + sizeof(struct ns_game) <= NS_HANDOFF_ADDR,
-               "ns_game overlaps the kernel volume handoff window");
+_Static_assert(sizeof(struct ns_game) <= NANO_FS_STATE_BYTES, "ns_game outgrew its reserved space (nano_heap_layout.h)");
+_Static_assert(NANO_FS_STATE_ADDR + NANO_FS_STATE_BYTES <= NS_HANDOFF_ADDR, "ns_game overlaps the kernel volume handoff window");
 static int g_mounted = 0;
 
 struct nano_file {
@@ -149,4 +154,30 @@ void *nano_fs_read_all(const char *path, uint32_t *out_size) {
     buf[sz] = 0;
     if (out_size) *out_size = sz;
     return buf;
+}
+
+/* Save file (nano_fs.h). One open save per game; store needs an open first. */
+static int g_save_open, g_save_empty;
+int nano_fs_save_open(const char *path, uint32_t game_id, uint32_t schema) {
+    g_save_open = g_save_empty = 0;
+    if (!path || !game_id || !g_mounted) return -1;
+#ifdef NANO_EMU_FILES_ADDR
+    if (nemu()) return -1;   /* emulator file table is read-only */
+#endif
+    int rc = ns_game_save_open(g_ns_game, path, game_id, schema);
+    if (rc != 0 && rc != NS_SAVE_EMPTY) return rc < 0 ? rc : -1;
+    g_save_open = 1; g_save_empty = rc == NS_SAVE_EMPTY;
+    return g_save_empty;
+}
+int nano_fs_save_load(void *buf, uint32_t cap, uint32_t *len) {
+    if (!g_save_open || g_save_empty || !buf || !len) return -1;
+    int rc = ns_game_save_load(g_ns_game, buf, cap, len);
+    return rc ? (rc < 0 ? rc : -1) : 0;
+}
+int nano_fs_save_store(const void *buf, uint32_t len) {
+    if (!g_save_open || (!buf && len) || len > NANO_FS_SAVE_MAX) return -1;
+    int rc = ns_game_save_store(g_ns_game, buf, len);
+    if (rc) { g_save_open = 0; return rc < 0 ? rc : -1; }   /* save.h: a failed store needs a fresh mount */
+    g_save_empty = 0;
+    return 0;
 }

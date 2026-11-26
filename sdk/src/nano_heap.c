@@ -7,14 +7,17 @@
 #include "math.h"
 #include "ctype.h"
 
-/* ---- Free-list heap across cached CPU-only regions (24 MiB total):
- *   1. MM_GAME_HEAP upper: 0x0a600000..0x0affffff (10 MiB, clear of g_ns_game at 0x0a400000)
- *   2. MM_GAME_HEAP lower: 0x0a000000..0x0a3fffff (4 MiB)
- *   3. MM_GAME tail:       __bss_end..0x0b9fffff  (~5.9 MiB)
- *   4. MM_GAME_HEAP2:      0x0ba20000..0x0be40000 (4.1 MiB, clear of 0x0ba00000/0x0be60000)
+/* ---- Free-list heap across cached CPU-only regions (~24 MiB total):
+ *   1. MM_GAME_HEAP above the file system state: 0x0a1c0000..0x0affffff (14.25 MiB,
+ *      nano_heap_layout.h; one block up to 14 MiB fits, 10 MiB before)
+ *   2. MM_GAME tail:       __bss_end..0x0b9fffff  (~5.9 MiB less the game image)
+ *   3. MM_GAME_HEAP2:      0x0ba20000..0x0be40000 (4.1 MiB, clear of 0x0ba00000/0x0be60000)
  * Per NanoOS/src/memmap.h, report mirrors in MM_GAME_HEAP are only live from
- * rpt_mirror_write() at game exit until the next reset. ---- */
-#define HEAP_BYTES (10u * 1024u * 1024u)
+ * rpt_mirror_write() at game exit until the next reset. The kernel's mount handoff
+ * (0x0a5c0000, 256 KiB) is inside region 1 until nano_fs_mount has read it: allocations
+ * come from the region's start, so only an app allocating ~4 MiB before mounting reaches it. ---- */
+#include "nano_heap_layout.h"
+#define HEAP_BYTES (NANO_HEAP_MAIN_HI - NANO_HEAP_MAIN_LO)
 typedef struct blk_hdr {
     size_t size;
     struct blk_hdr *next;
@@ -22,7 +25,7 @@ typedef struct blk_hdr {
     uint32_t free_flag;
 } blk_hdr_t;
 
-static uint8_t *const heap_mem = (uint8_t *)0x0a600000u;
+static uint8_t *const heap_mem = (uint8_t *)NANO_HEAP_MAIN_LO;
 static blk_hdr_t *heap_head = 0;
 static blk_hdr_t *heap_rover = 0;
 extern char __bss_end[];
@@ -34,13 +37,6 @@ static void heap_init(void) {
     heap_head->prev = 0;
     heap_head->free_flag = 1;
     blk_hdr_t *tail = heap_head;
-
-    blk_hdr_t *lo = (blk_hdr_t *)0x0a000000u;
-    lo->size = (0x0a400000u - 0x0a000000u) - sizeof(blk_hdr_t);
-    lo->prev = tail;
-    lo->free_flag = 1;
-    tail->next = lo;
-    tail = lo;
 
     uintptr_t hi_start = ((uintptr_t)__bss_end + 4095u) & ~(uintptr_t)4095u;
     uintptr_t hi_end = 0x0ba00000u;
@@ -249,7 +245,9 @@ void exit(int status) { (void)status; for (;;) {} }
 /* ---- Minimal vsnprintf / sprintf ---- */
 int vsnprintf(char *buf, size_t size, const char *fmt, va_list ap) {
     size_t pos = 0;
-    #define PUTC(ch) do { if (size && pos + 1 < size) buf[pos] = (ch); ++pos; } while (0)
+    /* ch is evaluated exactly once: callers pass *fmt++, *s++ and va_arg(), which must
+     * advance even when the output is already truncated (else an endless loop) */
+    #define PUTC(ch) do { char putc_ = (char)(ch); if (size && pos + 1 < size) buf[pos] = putc_; ++pos; } while (0)
     while (*fmt) {
         if (*fmt != '%') { PUTC(*fmt++); continue; }
         ++fmt;
@@ -354,60 +352,11 @@ void qsort(void *base, size_t nmemb, size_t size, int (*compar)(const void *, co
 }
 
 /* ---- Math ---- */
-double fabs(double x) { return x < 0 ? -x : x; }
-float fabsf(float x) { return x < 0 ? -x : x; }
-double floor(double x) { long i = (long)x; return (double)(x < (double)i ? i - 1 : i); }
-float floorf(float x) { return (float)floor(x); }
-double ceil(double x) { long i = (long)x; return (double)(x > (double)i ? i + 1 : i); }
-float ceilf(float x) { return (float)ceil(x); }
-
 /* Hardware VFP square root (vsqrt): this file is built with VFP (app.mk);
  * startup.s enables the FPU for all apps. The former 24-step Newton loop in
  * software doubles cost microseconds per call (OpenLara animation: ~13 ms per
  * frame). Non-positive input still returns 0. */
 double sqrt(double x) { return x <= 0.0 ? 0.0 : __builtin_sqrt(x); }
 float sqrtf(float x) { return x <= 0.0f ? 0.0f : __builtin_sqrtf(x); }
-
-double sin(double x) {
-    const double two_pi = 6.28318530717958647692;
-    x = x - floor(x / two_pi) * two_pi;
-    if (x > M_PI) x -= two_pi;
-    if (x > M_PI * 0.5) x = M_PI - x;
-    else if (x < -M_PI * 0.5) x = -M_PI - x;
-    double x2 = x * x;
-    return x * (1.0 - x2 / 6.0 * (1.0 - x2 / 20.0 * (1.0 - x2 / 42.0 * (1.0 - x2 / 72.0))));
-}
-float sinf(float x) { return (float)sin(x); }
-double cos(double x) { return sin(x + M_PI * 0.5); }
-float cosf(float x) { return (float)cos(x); }
-double tan(double x) { double c = cos(x); return fabs(c) < 1e-12 ? 0.0 : sin(x) / c; }
-float tanf(float x) { return (float)tan(x); }
-
-double atan2(double y, double x) {
-    if (x == 0.0 && y == 0.0) return 0.0;
-    double ax = fabs(x), ay = fabs(y);
-    double a = ax < ay ? ax / ay : ay / ax;
-    double s = a * a;
-    double r = ((-0.0464964749 * s + 0.15931422) * s - 0.327622764) * s * a + a;
-    if (ay > ax) r = 1.57079637 - r;
-    if (x < 0.0) r = M_PI - r;
-    if (y < 0.0) r = -r;
-    return r;
-}
-float atan2f(float y, float x) { return (float)atan2(y, x); }
-double acos(double x) {
-    if (x >= 1.0) return 0.0;
-    if (x <= -1.0) return M_PI;
-    return atan2(sqrt(1.0 - x * x), x);
-}
-float acosf(float x) { return (float)acos(x); }
-double pow(double x, double y) {
-    if (y == 0.0) return 1.0;
-    if (x <= 0.0) return 0.0;
-    int iy = (int)y;
-    if ((double)iy == y && iy >= 0 && iy <= 16) {
-        double r = 1.0; while (iy--) r *= x; return r;
-    }
-    return 1.0;
-}
-float powf(float x, float y) { return (float)pow(x, y); }
+/* the rest of libm (weak: an app's own definitions win); tests/test_math.py checks it */
+#include "nano_math.inc"

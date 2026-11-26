@@ -32,6 +32,26 @@ float asinf(float x);
 float atan2f(float y, float x);
 float expf(float x);
 float logf(float x);
+double trunc(double x);
+double round(double x);
+double fmod(double x, double y);
+double ldexp(double x, int e);
+double frexp(double x, int *e);
+double modf(double x, double *ip);
+double log(double x);
+double log10(double x);
+double log2(double x);
+double exp2(double x);
+double atan(double x);
+long lround(double x);
+long lroundf(float x);
+float truncf(float x);
+float roundf(float x);
+float ldexpf(float x, int e);
+float log10f(float x);
+float log2f(float x);
+float exp2f(float x);
+float atanf(float x);
 #ifdef __cplusplus
 }
 #endif
