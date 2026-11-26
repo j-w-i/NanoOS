@@ -159,8 +159,29 @@
 #ifndef GL2_MAX_TEXTURE_SIZE
 #define GL2_MAX_TEXTURE_SIZE 64
 #endif
+/* Channel copies of textures the multi-pass path keeps (gl2_texture_derived): two per font atlas
+ * for a two-colour text shader. */
+#ifndef GL2_DERIVED_SLOTS
+#define GL2_DERIVED_SLOTS 8u
+#endif
+/* Texture memory the copies may hold together: the least recently used go first (they are
+ * rebuilt when needed again). A texture that does not fit drops them all and retries. */
+#ifndef GL2_DERIVED_BUDGET
+#define GL2_DERIVED_BUDGET (GL2_TEXTURE_ARENA_BYTES / 4u)
+#endif
+/* Vertex attribute locations an application may use (GLES 2.0 requires at least 8). A program
+ * still reads at most 5 attributes: the vertex compiler maps them onto the MBX's 5 vertex slots
+ * (position, normal, colour, uv0, uv1) and attr_bind[slot] names the location feeding each. */
+#ifndef GL2_MAX_VERTEX_ATTRIBS
+#define GL2_MAX_VERTEX_ATTRIBS 8u
+#endif
 #ifndef GL2_MAX_FBO_SIZE
 #define GL2_MAX_FBO_SIZE GL2_MAX_TEXTURE_SIZE
+#endif
+/* CPU scratch for FBO renders that fall back to the software rasteriser, and for glCopyTex*.
+ * FBOs larger than this draw on the GPU only (egl_nano's native FBO path); 3 * size^2 * 4 bytes. */
+#ifndef GL2_FBO_SOFT_SIZE
+#define GL2_FBO_SOFT_SIZE GL2_MAX_FBO_SIZE
 #endif
 #ifndef GL2_TEXTURE_SLOT_BYTES
 #define GL2_TEXTURE_SLOT_BYTES 24576u /* level0 16KiB + full twiddled mip chain */
@@ -213,6 +234,10 @@ typedef struct {                     /* precompiled fragment shader */
     uint8_t fog_mask, fog_comp; const char *fog_name;
     uint8_t approx; /* the single-pass plan approximates the source (dropped builtins, folded or stripped terms, offset taps) */
     uint8_t mp;     /* nonzero: drawn as this many GPU passes (gl2fmp.inc) instead of the single-pass plan */
+    /* The plan reads this varying as the vertex colour: the shader has no vColor/vDiffuse and uses
+     * one other varying where a colour would be (Clash of Clans: texture2D(s, uv) * v_color). The
+     * GPU copy of the vertex shader writes it to the colour output (gpu_variant renames it). */
+    const char *colour_name;
 } gl2_fs_entry;
 #if !defined(GL2_WAIT_SCALE) && (defined(NANO_EMU) || defined(NANO_EMU_FILES_ADDR))
 #define GL2_WAIT_SCALE 100u   /* NanoEmu build (see below) */
@@ -247,7 +272,7 @@ typedef struct {                     /* precompiled fragment shader */
 #define GL2_MP_LUT_RING 8   /* tables alive at once: four that change every frame */
 typedef struct { uint8_t op, fn; uint16_t a, b; float value; } gl2_mp_lut_insn; /* SSA; F_INPUT: a = 0..2 direction lane, 16 + 4*uniform + lane */
 typedef struct { uint16_t n, out[3]; uint8_t on, usrc[16]; uint32_t serial; gl2_mp_lut_insn code[GL2_MP_LUT_INS]; } gl2_mp_lut; /* usrc as mp_usrc; serial: unique per link (table cache key) */
-typedef struct {gl2_fs_entry e;char samplers[2][32],varyings[3][32],uniforms[16][32],fold_vary[32],fog_vary[32];gl2_soft_program software;} gl2_fs_owned;
+typedef struct {gl2_fs_entry e;char samplers[2][32],varyings[3][32],uniforms[16][32],fold_vary[32],fog_vary[32],colour_vary[32];gl2_soft_program software;} gl2_fs_owned;
 typedef struct { uint32_t type, src_hash, ok, used, attachments, delete_pending, source_length; char log[64]; const char *src; vsc_result *vs; const gl2_fs_entry *fs; } gl2_shader;
 typedef struct { uint32_t used, ok, vsh, fsh, delete_pending, executable, validate_status; gl2_program prog; vsc_result vs; const gl2_fs_entry *fs; gl2_fs_owned fs_owned; uint8_t sampler_unit[2],fragment_vertex_alias[16];float fragment_values[16][4]; uint8_t attr_bind[5], nbind; char bind_name[8][32]; uint8_t bind_loc[8]; uint32_t blob[1]; char log[64]; uint32_t gpu_code[VSC_MAX_INSTR][2]; /* vs.code pruned to what the native TSP reads */ uint32_t gpu_nlit; uint16_t gpu_lit_idx[VSC_MAX_LIT]; float gpu_lit_val[VSC_MAX_LIT][4]; uint8_t full_normal_input, full_uv1_input, full_omit_colour; /* input layout of the unpruned code (software path) */
     /* zero-uniform specialisation (gl2api.c spec_select): candidate constant rows, cached variants */
@@ -255,6 +280,8 @@ typedef struct { uint32_t used, ok, vsh, fsh, delete_pending, executable, valida
     /* multi-pass fragment programs (gl2fmp.inc): the passes are hidden programs in the same pool */
     uint8_t mp_n, mp_blend_ok, mp_hidden, mp_q[6], mp_op[6], mp_sampler[6]; /* per pass: program slot, combine op, parent sampler index (0xff none) */
     uint8_t mp_acc_n, mp_acc_q[16], mp_acc_op[16], mp_acc_sampler[16];          /* the same for additive (ONE/ONE) draws: product through destination alpha */
+    uint32_t mp_derive[6], mp_acc_derive[16]; uint8_t mp_over;                   /* per pass: derived channel texture (0 none, 1+ch; 4 | weights << 8: weighted r+g+b, see gl2_texture_derived); over: passes blend with the draw's function */
+    uint8_t mp_pos;               /* VGP input slot gl_Position is an affine function of (0xff: none or not provably affine): mp_draw groups primitives that cannot overlap */
     gl2_mp_lut mp_lut;            /* sampler index 0xfe in mp_sampler: this table */
     uint8_t mp_usrc[GL2_MAX_UNI]; /* in a pass program: where uniform u comes from (0 none, j+1 parent vertex uniform, 0x80|i parent fragment uniform, 0xff blend flag) */
 } gl2_prog_obj;
@@ -277,6 +304,7 @@ typedef struct {
     uint32_t level_mask, mip_complete;
     uint32_t arena_off, arena_bytes; /* storage in the texture arena: level 0 plus its whole mip chain */
     uint32_t gpu_ref; /* sampled by a GPU draw since the GPU was last seen idle (gl2tex.c tex_write_blocked) */
+    uint32_t version; /* bumped on every write of its pixels (derived textures follow it) */
 } gl2_texture_obj;
 typedef struct { uint32_t name,reserved,used,width,height,format,defined; } gl2_renderbuffer;
 typedef struct { uint32_t name,reserved,used,color_texture,depth_renderbuffer,stencil_renderbuffer; } gl2_framebuffer;
@@ -288,7 +316,7 @@ typedef struct gl2_ctx {
     uint32_t err, err_site, err_aux, target_w, target_h; const gl2_fs_entry *cache; uint32_t ncache;
     char shader_source[GL2_MAX_SHADERS][GL2_SHADER_SOURCE_BYTES];
     gl2_shader sh[GL2_MAX_SHADERS]; vsc_result sh_vs[GL2_MAX_SHADERS]; gl2_fs_owned sh_fs[GL2_MAX_SHADERS]; gl2_prog_obj *pr; uint32_t cur; /* one result per shader ID; slot 0 unused */
-    gl2_attribute attr[5];
+    gl2_attribute attr[GL2_MAX_VERTEX_ATTRIBS];   /* GL locations; a program maps up to 5 onto the MBX vertex slots */
     gl2_buffer buffers[GL2_MAX_BUFFERS];
 #ifdef GL2_BUFFER_POOL_BYTES
     uint8_t buffer_pool[GL2_BUFFER_POOL_BYTES];
@@ -300,9 +328,18 @@ typedef struct gl2_ctx {
     gl2_texture_obj textures[GL2_MAX_TEXTURES];
     uint32_t texture_binding[2], texture_managed[2], active_texture, next_texture, unpack_alignment;
     uint8_t *texture_cpu; uint32_t texture_va, texture_arena_used;
+    uint8_t *npot_scratch; uint32_t npot_scratch_bytes;   /* gl2_texture_npot_scratch: NPOT uploads are resampled here */
+    uint32_t caps_extra;                                   /* GL2_CAP_* bits of glEnable state with no MBX effect */
+    struct { uint32_t src, ch, version, name, last; } derived[GL2_DERIVED_SLOTS]; uint32_t derived_clock; /* gl2_texture_derived cache (least recently used goes) */
+    uint32_t blend_eq_rgb, blend_eq_alpha;                 /* glBlendEquation(Separate); the MBX blends with FUNC_ADD */
     gl2_texture_sync_fn texture_sync; void *texture_sync_user;
     int (*texture_write_guard)(void *user); void *texture_write_guard_user; /* optional BEFORE-write veto: 0 idle, >0 GPU busy (only textures it may read are refused), <0 refuse all */
     uint32_t texture_gpu_refs; /* some texture has gpu_ref set: the arena must not be recycled */
+    /* optional: wait until no queued GPU work can sample texture memory; 0 = done (retired arena
+     * blocks may be reused), else not now (draws recorded in an open frame may still sample
+     * them). gl2tex.c calls it only when a texture does not fit (tex_reserve). */
+    int (*texture_gpu_wait)(void *user); void *texture_gpu_wait_user;
+    uint32_t arena_reclaims;   /* times a full arena was relieved by waiting for the GPU */
     uint32_t soft_draws,diagnostic_gpu,soft_depth_initialized;
     uint32_t *soft_target;float *soft_depth;uint32_t soft_width,soft_height,soft_stride;
     gl2_submit_fn submit; void *submit_user;
@@ -320,9 +357,9 @@ typedef struct gl2_ctx {
     uint32_t cached_hdr_words, cached_hdr[GL2_MAX_HEADER_WORDS];
     gl2_framebuffer framebuffers[GL2_MAX_FRAMEBUFFERS]; gl2_renderbuffer renderbuffers[GL2_MAX_RENDERBUFFERS];
     uint32_t framebuffer_binding, renderbuffer_binding, next_framebuffer, next_renderbuffer;
-    uint32_t fbo_color[GL2_MAX_FBO_SIZE * GL2_MAX_FBO_SIZE];
-    float fbo_depth[GL2_MAX_FBO_SIZE * GL2_MAX_FBO_SIZE];
-    uint8_t copy_pixels[GL2_MAX_FBO_SIZE * GL2_MAX_FBO_SIZE * 4];
+    uint32_t fbo_color[GL2_FBO_SOFT_SIZE * GL2_FBO_SOFT_SIZE];
+    float fbo_depth[GL2_FBO_SOFT_SIZE * GL2_FBO_SOFT_SIZE];
+    uint8_t copy_pixels[GL2_FBO_SOFT_SIZE * GL2_FBO_SOFT_SIZE * 4];
     gl2_soft_saved fbo_saved; uint32_t fbo_active;
     uint32_t fbo_soft_mark, fbo_soft_cleared; /* software draws at bind / software clear since bind: fb_unbind stores only a scratch that was drawn */
     uint32_t texture_write_force;            /* backend-only: a deferred FBO store bypasses the write guard */
@@ -429,6 +466,25 @@ void gl2_bind_texture_native(gl2_ctx *c,uint32_t unit,uint32_t gpu_va,uint32_t l
  * CPU arena must be 4-byte aligned (GPU VA remains 128-byte aligned).
  * Callback may flush/upload but never implies a GPU wait; NULL is valid for coherent memory. */
 void gl2_texture_arena(gl2_ctx *c, void *cpu, uint32_t gpuva, uint32_t bytes, gl2_texture_sync_fn sync, void *user);
+/* Non-power-of-two textures (GLES 2.0 allows them at level 0). The MBX samples power-of-two
+ * textures only, so glTexImage2D resamples an NPOT level-0 image to the next power of two (at
+ * most GL2_MAX_TEXTURE_SIZE) in this CPU buffer, then uploads it like any other texture:
+ * normalised coordinates cover the same image and the GPU samples it as usual. Without a
+ * buffer (or with one too small) NPOT images stay GL_INVALID_VALUE. */
+void gl2_texture_npot_scratch(gl2_ctx *c, void *buf, uint32_t bytes);
+/* Multi-pass channel factors: texture `name` with channel ch (0..2) copied into all four channels,
+ * in the same storage. Built on first use, cached until the source is written again; 0 on failure
+ * (compressed storage, no arena space). */
+uint32_t gl2_texture_derived(gl2_ctx *c, uint32_t name, uint32_t ch);
+void gl2_texture_report(gl2_ctx *c, void (*line)(const char *));
+void gl2_texture_stats(gl2_ctx *c, uint32_t *used, uint32_t *derived, uint32_t *largest_free);   /* diagnostics: name off bytes w h storage flags(1 reserved 2 defined 4 gpu_ref 8 retired) */
+#define GL2_CAP_DITHER                 1u
+#define GL2_CAP_POLYGON_OFFSET_FILL    2u
+#define GL2_CAP_STENCIL_TEST           4u
+#define GL2_CAP_SAMPLE_ALPHA_TO_COVERAGE 8u
+#define GL2_CAP_SAMPLE_COVERAGE        16u
+void glBlendEquation(gl2_ctx *c, uint32_t mode);
+void glBlendEquationSeparate(gl2_ctx *c, uint32_t rgb, uint32_t alpha);
 void glGenTextures(gl2_ctx *c, int n, uint32_t *names);
 void glBindTexture(gl2_ctx *c, uint32_t target, uint32_t name);
 void glDeleteTextures(gl2_ctx *c, int n, const uint32_t *names);

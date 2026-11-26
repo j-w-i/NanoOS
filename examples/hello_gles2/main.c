@@ -633,8 +633,9 @@ int nano_example_main(const struct nanoos_api *api) {
 #ifdef HELLO_VIEWPORT_CLIP
     {
         /* Viewport / scissor clipping check (GL clips draws to the viewport and scissor; the SDK
-         * uses the VGP clip planes 5.y / 5.z). A quad larger than the viewport is drawn; three
-         * pixels per case are read back: R = drawn, B = clear colour. */
+         * uses the VGP clip planes 5.z / 5.y / 5.x, up to three edges). A quad larger than the
+         * viewport is drawn; three pixels per case are read back: R = drawn, B = clear colour.
+         * The last two cases (four scissor edges) are reported only: the GPU path refuses them. */
         static const char *pvs = "attribute vec4 aPos;\nattribute vec4 aCol;\nvarying vec4 vColor;\nvoid main(){ vColor = aCol; gl_Position = aPos; }\n";
         static const char *pfs = "precision mediump float;\nvarying vec4 vColor;\nvoid main(){ gl_FragColor = vColor; }\n";
         GLuint pv = compile_shader(GL_VERTEX_SHADER, pvs), pf = compile_shader(GL_FRAGMENT_SHADER, pfs);
@@ -653,9 +654,17 @@ int nano_example_main(const struct nanoos_api *api) {
             { {0,0,240,432},   {0,0,0,0},     {{120,420},{120,216},{120,10}},  "RRR" },
             { {0,0,240,432},   {0,150,240,132}, {{120,300},{120,216},{120,130}}, "BRB" },
             { {0,150,240,132}, {0,0,0,0},     {{120,283},{120,281},{120,150}}, "BRR" },
+            /* three scissor edges inside the target (left, right, top): the third is on 5.x */
+            { {0,0,240,432},   {40,0,160,300},  {{20,150},{120,150},{220,150}}, "BRB" },
+            { {0,0,240,432},   {40,0,160,300},  {{120,350},{120,290},{120,10}},  "BRR" },
+            { {0,0,240,432},   {0,60,200,300},  {{120,30},{120,200},{120,380}},  "BRB" },
+            /* four edges: reported, not counted */
+            { {0,0,240,432},   {40,100,160,200}, {{120,50},{120,200},{120,350}}, "BRB" },
+            { {0,0,240,432},   {40,100,160,200}, {{20,200},{120,200},{220,200}}, "BRB" },
         };
+        const unsigned counted = sizeof cs / sizeof cs[0] - 2u;
         rtext("NANOOS GL2 GAME build " __DATE__ " " __TIME__ "\nVCLIP linked "); rword((uint32_t)plinked); rtext("\n");
-        unsigned ok = 0, n = sizeof cs / sizeof cs[0];
+        unsigned ok = 0, n = sizeof cs / sizeof cs[0], ok_counted = 0;
         for (unsigned i = 0; i < n; ++i) {
             char got[4] = {0,0,0,0}; uint32_t e = 0;
             for (unsigned f = 0; f < 3; ++f) {
@@ -672,12 +681,13 @@ int nano_example_main(const struct nanoos_api *api) {
             }
             glDisable(GL_SCISSOR_TEST);
             int pass = got[0] == cs[i].want[0] && got[1] == cs[i].want[1] && got[2] == cs[i].want[2] && !e;
-            ok += (unsigned)pass;
-            rtext("V "); rtext(got); rtext(" want "); rtext(cs[i].want); rtext(pass ? " ok\n" : " BAD\n");
+            ok += (unsigned)pass; if (i < counted) ok_counted += (unsigned)pass;
+            rtext("V "); rtext(got); rtext(" want "); rtext(cs[i].want); rtext(pass ? " ok" : " BAD"); rtext(i < counted ? "\n" : " (4 edges, not counted) err "); if (i >= counted) { rword(e); rtext("\n"); }
         }
         uint32_t fr = 0, sw = 0, fault = 0; nano_app_gfx_stats(&fr, &sw, &fault);
         rtext("VCLIP frames/sw/fault "); rword(fr); rword(sw); rword(fault); rtext("\n");
-        rtext(ok == n && fault == 0u ? "HELLO PASS\n" : "HELLO FAIL\n");
+        (void)ok;
+        rtext(ok_counted == counted && fault == 0u ? "HELLO PASS\n" : "HELLO FAIL\n");
         report[rused] = 0;
         rpt_mirror_write(report, rused, rpt_sum(report, rused));
         nano_app_dcache_clean();

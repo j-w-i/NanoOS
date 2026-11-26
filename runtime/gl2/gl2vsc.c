@@ -65,7 +65,7 @@ static V mkv(int f, int i, int w) { V v; v.f = f; v.i = i; v.w = w; v.hascv = 0;
 static V cnst(const float *vals, int w) {
     float key[4] = { 0, 0, 0, 0 }; for (int k = 0; k < w; ++k) key[k] = vals[k];
     int idx = -1;
-    for (uint32_t j = 0; j < R->nlit; ++j) { if (R->clip_lit >= 0 && (int32_t)j - R->clip_lit >= 0 && (int32_t)j - R->clip_lit < 2) continue; int same = 1; for (int k = 0; k < 4; ++k) if (R->lit_val[j][k] != key[k]) same = 0; if (same) { idx = R->lit_idx[j]; break; } }
+    for (uint32_t j = 0; j < R->nlit; ++j) { if (R->clip_lit >= 0 && (int32_t)j - R->clip_lit >= 0 && (int32_t)j - R->clip_lit < 3) continue; int same = 1; for (int k = 0; k < 4; ++k) if (R->lit_val[j][k] != key[k]) same = 0; if (same) { idx = R->lit_idx[j]; break; } }
     if (idx < 0) {
         if (R->nlit >= VSC_MAX_LIT || nc >= 112) { fail("out of constants"); idx = 0; }
         else { idx = nc++; R->lit_idx[R->nlit] = (uint16_t)idx; for (int k = 0; k < 4; ++k) R->lit_val[R->nlit][k] = key[k]; ++R->nlit; }
@@ -501,22 +501,20 @@ static int parse_block(Block *b){
     }
     eat("}");return 1;
 }
-/* Clip distances (output 5). 5.x = w + z: near plane. 5.y and 5.z = position . two plane rows
- * the runtime rewrites per draw (gl2api.c clip_sync): 5.y is the far plane w - z by default; 5.z
- * is the user plane, active when the draw's control word has bit 20. Hardware probe (run
- * clipprobe-1..3): the TA clips on 5.y always and on 5.z with bit 20; 5.w is never used. So a
- * viewport / scissor edge inside the target costs no CPU work: one edge on 5.z, a second on 5.y. */
+/* Clip distances (output 5): position . three plane rows the runtime rewrites per draw
+ * (gl2api.c sync_prog_target). 5.x is the near plane w + z by default, 5.y the far plane w - z,
+ * 5.z the user plane, active when the draw's control word has bit 20. Hardware probe (run
+ * clipprobe-1..3): the TA clips on 5.y always and on 5.z with bit 20; 5.w is never used; 5.x is
+ * the native near distance (examples/hello_gles2 HELLO_VIEWPORT_CLIP checks a scissor edge on
+ * it). So up to three viewport / scissor edges inside the target cost no CPU work. */
 static void emit_clip(void){
-    V d[2]={position_value,position_value};
-    for(int k=0;k<4;++k){d[0].sw[k]=position_value.sw[3];d[1].sw[k]=position_value.sw[2];}
-    emit(ADD,5,1,d,2,0,0);
     if(R->clip_lit<0){
-        if(R->nlit+2>VSC_MAX_LIT||nc+2>112){fail("out of constants");return;}
-        static const float rows[2][4]={{0,0,-1,1},{0,0,0,1}};
+        if(R->nlit+3>VSC_MAX_LIT||nc+3>112){fail("out of constants");return;}
+        static const float rows[3][4]={{0,0,-1,1},{0,0,0,1},{0,0,1,1}};
         R->clip_lit=(int32_t)R->nlit;
-        for(int r=0;r<2;++r){R->lit_idx[R->nlit]=(uint16_t)nc++;for(int k=0;k<4;++k)R->lit_val[R->nlit][k]=rows[r][k];++R->nlit;}
+        for(int r=0;r<3;++r){R->lit_idx[R->nlit]=(uint16_t)nc++;for(int k=0;k<4;++k)R->lit_val[R->nlit][k]=rows[r][k];++R->nlit;}
     }
-    for(int r=0;r<2;++r){V s[2]={position_value,mkv(1,R->lit_idx[R->clip_lit+r],4)};emit(DP4,5,r?4:2,s,2,0,0);}
+    for(int r=0;r<3;++r){V s[2]={position_value,mkv(1,R->lit_idx[R->clip_lit+r],4)};emit(DP4,5,r==2?1:r?4:2,s,2,0,0);}
 }
 static int emit_position_mask(const int *mask,int nm,V v){
     if(nm<=0){fail("empty position mask");return 0;}

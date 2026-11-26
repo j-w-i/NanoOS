@@ -24,8 +24,8 @@ int gl2_soft_is_texture_cube(const gl2_soft_program *p){
  for(unsigned k=0;k<4;++k){const gl2_soft_insn *i=&p->code[p->output[k]];if(i->op!=GL2_SMUL||!((s_input_channel(p,i->a,k)&&s_square_channel(p,i->b,k))||(s_input_channel(p,i->b,k)&&s_square_channel(p,i->a,k))))return 0;}return 1;
 }
 int gl2_program_needs_software(const gl2_ctx *c,const gl2_prog_obj *p){
- /* a partial scissor needing at most two clip edges runs natively on the VGP clip planes (sync_prog_target) */
- if((GL2_DRAW_SCISSOR_BLOCKS(c)&&clip_edge_count(c)>2u)||c->color_mask!=0xfu)return 1;
+ /* a partial scissor needing at most three clip edges runs natively on the VGP clip planes (sync_prog_target) */
+ if((GL2_DRAW_SCISSOR_BLOCKS(c)&&clip_edge_count(c)>3u)||c->color_mask!=0xfu)return 1;
  /* a multi-pass program draws through its pass programs: native when each of them is */
  if(p&&p->mp_n){for(unsigned i=0;i<p->mp_n;++i)if(gl2_program_needs_software(c,&c->pr[p->mp_q[i]]))return 1;for(unsigned i=0;i<p->mp_acc_n;++i)if(gl2_program_needs_software(c,&c->pr[p->mp_acc_q[i]]))return 1;return 0;}
  const gl2_soft_program *s=p&&p->fs?p->fs->software:0;if(!s)return 0;

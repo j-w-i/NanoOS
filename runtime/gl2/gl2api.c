@@ -5,11 +5,11 @@ uint32_t gl2_hash(const char *s) { uint32_t h = 2166136261u; while (*s) { h ^= (
 #include "gl2fsc.inc"
 #include "gl2fmp.inc"
 static void fs_copy(gl2_fs_owned *dst,const gl2_fs_entry *src){
- dst->e=*src;if(src->fold_name){scpy(dst->fold_vary,src->fold_name,32);dst->e.fold_name=dst->fold_vary;}if(src->fog_name){scpy(dst->fog_vary,src->fog_name,32);dst->e.fog_name=dst->fog_vary;}if(src->software){dst->software=*src->software;dst->e.software=&dst->software;}for(unsigned i=0;i<src->nsampler;++i){scpy(dst->samplers[i],src->sampler_names[i],32);dst->e.sampler_names[i]=dst->samplers[i];}
+ dst->e=*src;if(src->fold_name){scpy(dst->fold_vary,src->fold_name,32);dst->e.fold_name=dst->fold_vary;}if(src->fog_name){scpy(dst->fog_vary,src->fog_name,32);dst->e.fog_name=dst->fog_vary;}if(src->colour_name){scpy(dst->colour_vary,src->colour_name,32);dst->e.colour_name=dst->colour_vary;}if(src->software){dst->software=*src->software;dst->e.software=&dst->software;}for(unsigned i=0;i<src->nsampler;++i){scpy(dst->samplers[i],src->sampler_names[i],32);dst->e.sampler_names[i]=dst->samplers[i];}
  for(unsigned i=0;i<src->nuniform;++i){scpy(dst->uniforms[i],src->uniform_names[i],32);dst->e.uniform_names[i]=dst->uniforms[i];}
  for(unsigned i=0;i<src->nvary;++i){scpy(dst->varyings[i],src->vary_names[i],32);dst->e.vary_names[i]=dst->varyings[i];}
 }
-static void fs_rebase(gl2_prog_obj *p){p->fs=&p->fs_owned.e;if(p->fs_owned.e.fold_name)p->fs_owned.e.fold_name=p->fs_owned.fold_vary;if(p->fs_owned.e.fog_name)p->fs_owned.e.fog_name=p->fs_owned.fog_vary;if(p->fs->software)p->fs_owned.e.software=&p->fs_owned.software;for(unsigned i=0;i<p->fs->nuniform;++i)p->fs_owned.e.uniform_names[i]=p->fs_owned.uniforms[i];for(unsigned i=0;i<p->fs->nsampler;++i)p->fs_owned.e.sampler_names[i]=p->fs_owned.samplers[i];for(unsigned i=0;i<p->fs->nvary;++i)p->fs_owned.e.vary_names[i]=p->fs_owned.varyings[i];p->prog.plan=&p->fs->plan[0][0];}
+static void fs_rebase(gl2_prog_obj *p){p->fs=&p->fs_owned.e;if(p->fs_owned.e.fold_name)p->fs_owned.e.fold_name=p->fs_owned.fold_vary;if(p->fs_owned.e.fog_name)p->fs_owned.e.fog_name=p->fs_owned.fog_vary;if(p->fs_owned.e.colour_name)p->fs_owned.e.colour_name=p->fs_owned.colour_vary;if(p->fs->software)p->fs_owned.e.software=&p->fs_owned.software;for(unsigned i=0;i<p->fs->nuniform;++i)p->fs_owned.e.uniform_names[i]=p->fs_owned.uniforms[i];for(unsigned i=0;i<p->fs->nsampler;++i)p->fs_owned.e.sampler_names[i]=p->fs_owned.samplers[i];for(unsigned i=0;i<p->fs->nvary;++i)p->fs_owned.e.vary_names[i]=p->fs_owned.varyings[i];p->prog.plan=&p->fs->plan[0][0];}
 uint32_t (*gl2_prof_clock)(void);uint32_t gl2_prof[8];
 /* finer per-draw profile: 0 header build us, 1 delta compare us, 2 vc signature us, 3 header words built,
  * 4 header words sent, 5 vertex words sent, 6 full-header sends, 7 delta sends */
@@ -26,7 +26,8 @@ void gl2_init(gl2_ctx *c, gl2_prog_obj *progs, uint32_t *segbuf, uint32_t seg_ca
     c->st.depth_func = 0x201; c->st.depth_write = 1; c->st.src = 1; c->st.dst = 0; c->vp_w = 240; c->vp_h = 432;
     c->cull_face = GL_BACK; c->front_face = GL_CCW; c->clear_depth = 1.f; c->color_mask = 0xfu; c->scissor_box[0]=0;c->scissor_box[1]=0;c->scissor_box[2]=240;c->scissor_box[3]=432;
     c->next_buffer = 1; c->next_texture = 1; c->unpack_alignment = 4; c->pack_alignment = 4; c->mp_mode = GL2_MP_MODE;
-    for (uint32_t i = 0; i < 5; ++i) { c->attr[i].size = 4; c->attr[i].stride = 16; c->attr[i].type = GL_FLOAT; c->attr[i].current[3] = 1; }
+    c->caps_extra = GL2_CAP_DITHER; c->blend_eq_rgb = c->blend_eq_alpha = 0x8006u;
+    for (uint32_t i = 0; i < GL2_MAX_VERTEX_ATTRIBS; ++i) { c->attr[i].size = 4; c->attr[i].stride = 16; c->attr[i].type = GL_FLOAT; c->attr[i].current[3] = 1; }
 }
 extern const uint32_t *gl2_hdr_memo_out;
 void gl2_invalidate_state_cache(gl2_ctx *c) {
@@ -275,6 +276,23 @@ static int vs_has_out(const gl2_prog_obj *P,const char *n){
     return 0;
 }
 static uint32_t sappend(char *d,uint32_t k,uint32_t cap,const char *s){while(*s&&k+1<cap)d[k++]=*s++;d[k]=0;return k;}
+/* Replace every whole-word occurrence of from with to in the NUL-terminated src (capacity cap). */
+static int rename_word(char *src,uint32_t cap,const char *from,const char *to){
+    static char out[GL2_SHADER_SOURCE_BYTES+768];uint32_t o=0,fl=0,tl=0;while(from[fl])++fl;while(to[tl])++tl;
+    if(!fl||cap>sizeof out)return -1;
+    for(uint32_t i=0;src[i];){
+        int idl=(src[i]>='a'&&src[i]<='z')||(src[i]>='A'&&src[i]<='Z')||src[i]=='_'||(src[i]>='0'&&src[i]<='9');
+        if(idl){uint32_t e=i;while((src[e]>='a'&&src[e]<='z')||(src[e]>='A'&&src[e]<='Z')||src[e]=='_'||(src[e]>='0'&&src[e]<='9'))++e;
+            int hit=e-i==fl;for(uint32_t q=0;hit&&q<fl;++q)if(src[i+q]!=from[q])hit=0;
+            const char *w=hit?to:src+i;uint32_t n=hit?tl:e-i;
+            if(o+n+1>=cap)return -1;
+            for(uint32_t q=0;q<n;++q)out[o++]=w[q];
+            i=e;continue;}
+        if(o+2>=cap)return -1;
+        out[o++]=src[i++];
+    }
+    out[o]=0;for(uint32_t i=0;i<=o;++i)src[i]=out[i];return 0;
+}
 /* The GPU compile of P's vertex shader (see link_build). Falls back to P->vs when
  * nothing is appended or the recompile would change the uniform/literal layout. */
 static const vsc_result *gpu_variant(gl2_ctx *c,gl2_prog_obj *P){
@@ -307,9 +325,11 @@ static const vsc_result *gpu_variant(gl2_ctx *c,gl2_prog_obj *P){
      * float -> byte conversion rounds up to 0.5 but loses up to 1.75 steps above. Shift colours
      * above 0.5 so they land on round(255 c): 3 VGP instructions per vertex, device only. */
     uint32_t kf=k;
+    const char *alias=P->fs->colour_name;   /* renamed vColor in this copy (see gl2_fs_entry.colour_name) */
     if(GL2_COLOUR_COMP&&!c->soft_target){
         const char *d=vs_out_name(P,1u);uint32_t w=0;
         for(uint32_t i=0;i<P->vs.nvary;++i)if(P->vs.vary_slot[i]==1u)w=P->vs.vary_w[i];
+        if(!d&&alias){d="vColor";w=4u;}
         if(d&&w==4u){
             /* one literal row (the VGP reads one constant register per instruction): step, MAD, MAD */
             k=sappend(add,k,sizeof add,"vec4 gl2k=vec4(-0.002191,0.004148,0.501,0.0);");
@@ -321,8 +341,9 @@ static const vsc_result *gpu_variant(gl2_ctx *c,gl2_prog_obj *P){
     /* with the colour correction first; without it if that changes the uniform / literal layout */
     for(unsigned attempt=0;attempt<2;++attempt){
         if(attempt){if(k==kf)break;k=kf;add[k]=0;}
-        if(!k)return &P->vs;
+        if(!k&&!alias)return &P->vs;
         if(gl2_preprocess(c->sh[P->vsh].src,src,GL2_SHADER_SOURCE_BYTES)!=0)return &P->vs;
+        if(alias&&rename_word(src,sizeof src,alias,"vColor"))return &P->vs;
         uint32_t len=0;while(src[len])++len;
         uint32_t close=len;while(close&&src[close-1]!='}')--close;   /* main() is the last body */
         if(!close||len+k+2>=sizeof src)continue;
@@ -344,7 +365,7 @@ uint32_t gl2_live_or;
 static uint32_t native_outputs(const gl2_fs_entry *fs){
     uint32_t m=0x21u|gl2_live_or;
     for(uint32_t i=0;i<fs->nvary;++i)if(fs->vary_slots[i]<8)m|=1u<<fs->vary_slots[i];
-    if(fs->needs_colour||fs->has_constp)m|=2u;
+    if(fs->needs_colour||fs->has_constp||fs->colour_name)m|=2u;
     if(fs->nsampler)m|=8u;
     if(fs->nplan>1)m|=0x18u;
     return m;
@@ -425,9 +446,10 @@ static uint32_t clip_edges(const gl2_ctx *c,float planes[4][4]){
 }
 static uint32_t clip_edge_count(const gl2_ctx *c){float pl[4][4];return clip_edges(c,pl);}
 /* GL clips every draw to its viewport (and scissor). The TA only clips to the target, so up
- * to two edges inside it go to the VGP clip planes (gl2vsc.c emit_clip): the first on 5.z
+ * to three edges inside it go to the VGP clip planes (gl2vsc.c emit_clip): the first on 5.z
  * (control bit 20), a second on 5.y in place of the far plane (the depth test still rejects
- * most of what lies beyond it). A third / fourth edge stays unclipped on the GPU. */
+ * most of what lies beyond it), a third on 5.x in place of the near plane (2D draws sit at
+ * z = 0, far from it). A fourth edge leaves the GPU path (gl2_program_needs_software). */
 static void sync_prog_target(const gl2_ctx *c,gl2_prog_obj *P){
     gl2_program *g=&P->prog;
     uint32_t tw,th;target_size(c,&tw,&th);
@@ -436,9 +458,9 @@ static void sync_prog_target(const gl2_ctx *c,gl2_prog_obj *P){
     g->clip_ctl=0;
     if(!g->clip_has)return;
     float planes[4][4];uint32_t n=clip_edges(c,planes);
-    float *far=P->gpu_lit_val[g->clip_slot],*user=P->gpu_lit_val[g->clip_slot+1u];
-    static const float far_plane[4]={0,0,-1,1},keep[4]={0,0,0,1};
-    for(int k=0;k<4;++k){far[k]=n>1?planes[1][k]:far_plane[k];user[k]=n?planes[0][k]:keep[k];}
+    float *far=P->gpu_lit_val[g->clip_slot],*user=P->gpu_lit_val[g->clip_slot+1u],*near=P->gpu_lit_val[g->clip_slot+2u];
+    static const float far_plane[4]={0,0,-1,1},keep[4]={0,0,0,1},near_plane[4]={0,0,1,1};
+    for(int k=0;k<4;++k){far[k]=n>1?planes[1][k]:far_plane[k];user[k]=n?planes[0][k]:keep[k];near[k]=n>2?planes[2][k]:near_plane[k];}
     if(n)g->clip_ctl=1u<<20;
 }
 static void sync_rotate(gl2_ctx *c){
@@ -533,6 +555,17 @@ static void link_build(gl2_ctx *c,gl2_prog_obj *P) {
     P->vs = *c->sh[P->vsh].vs; fs_copy(&P->fs_owned,c->sh[P->fsh].fs);P->fs=&P->fs_owned.e;
     }
     uint32_t has_col = 0, has_uv = 0; for (uint32_t i = 0; i < P->vs.nvary; ++i) { if (P->vs.vary_slot[i] == 1) has_col = 1; if (P->vs.vary_slot[i] == 3) has_uv = 1; }
+    if (P->fs->colour_name && !mp_link_vs) {
+        /* The fragment plan reads this varying as the colour: compile the vertex shader with it
+         * renamed vColor (the colour output) for every path. It must be a vec4 the vertex shader
+         * writes, with no other colour output beside it. */
+        uint32_t j; for (j = 0; j < P->vs.nvary; ++j) if (!scmp(P->vs.vary_name[j], P->fs->colour_name)) break;
+        static char rsrc[GL2_SHADER_SOURCE_BYTES + 768];
+        if (j == P->vs.nvary || P->vs.vary_w[j] != 4 || has_col || !c->sh[P->vsh].src ||
+            gl2_preprocess(c->sh[P->vsh].src, rsrc, GL2_SHADER_SOURCE_BYTES) != 0 || rename_word(rsrc, sizeof rsrc, P->fs->colour_name, "vColor") ||
+            gl2vsc_compile(rsrc, &P->vs) != 0) { scpy(P->log, "fragment colour varying does not match a vertex output", 64); return; }
+        has_col = 1;
+    }
     if (P->fs->needs_colour && !has_col) { scpy(P->log, "fragment shader reads a colour varying the vertex shader does not write", 64); return; }
     if (P->fs->nsampler && !has_uv) { scpy(P->log, "fragment shader samples a texture but the vertex shader writes no texcoord", 64); return; }
     if (P->fs->has_constp && !has_col) { scpy(P->log, "vertex shader needs a vec4 colour varying for this fragment shader", 64); return; }
@@ -667,6 +700,7 @@ static uint32_t mp_build_pass(gl2_ctx *c,gl2_prog_obj *P,const char *vbase,uint3
 /* Build the pass programs of a linked multi-pass program: per pass, the vertex shader with that
  * pass's colour / texture coordinate appended, and a one-pass fragment shader. 0 on success.
  * The additive list (destination alpha) is optional: it is dropped when it cannot be built. */
+static uint8_t mp_position_slot(const gl2_prog_obj *P);
 static int mp_link(gl2_ctx *c,gl2_prog_obj *P){
  static char fsrc[GL2_SHADER_SOURCE_BYTES],vbase[GL2_SHADER_SOURCE_BYTES],fst[MP_MAX_PASS+MP_ACC_MAX][512],decl[MP_MAX_PASS+MP_ACC_MAX][384],add[MP_MAX_PASS+MP_ACC_MAX][1280];
  if(!P->vsh||!P->fsh||!c->sh[P->fsh].src||!c->sh[P->vsh].src)return -1;
@@ -710,14 +744,16 @@ static int mp_link(gl2_ctx *c,gl2_prog_obj *P){
   uint32_t q=slot[i]?slot[i]:mp_build_pass(c,P,vbase,close,decl[i],add[i],fst[i]);
   if(!q){mp_release(c,P);return -1;}
   slot[i]=(uint8_t)q;
-  P->mp_q[P->mp_n]=(uint8_t)q;P->mp_op[P->mp_n]=op[i];P->mp_sampler[P->mp_n]=samp[i];++P->mp_n;
+  P->mp_q[P->mp_n]=(uint8_t)q;P->mp_op[P->mp_n]=op[i];P->mp_sampler[P->mp_n]=samp[i];
+  P->mp_derive[P->mp_n]=mp.pass[i].site!=0xff?f_mp_site_derive[mp.pass[i].site]:0;++P->mp_n;
  }
  for(unsigned i=n;i<n+na&&acc_ok;++i){
   for(unsigned j=0;j<i;++j)if(slot[j]&&!scmp(fst[j],fst[i])&&!scmp(decl[j],decl[i])&&!scmp(add[j],add[i])){slot[i]=slot[j];break;}
   uint32_t q=slot[i]?slot[i]:mp_build_pass(c,P,vbase,close,decl[i],add[i],fst[i]);
   if(!q){acc_ok=0;break;}
   slot[i]=(uint8_t)q;
-  P->mp_acc_q[P->mp_acc_n]=(uint8_t)q;P->mp_acc_op[P->mp_acc_n]=op[i];P->mp_acc_sampler[P->mp_acc_n]=samp[i];++P->mp_acc_n;
+  P->mp_acc_q[P->mp_acc_n]=(uint8_t)q;P->mp_acc_op[P->mp_acc_n]=op[i];P->mp_acc_sampler[P->mp_acc_n]=samp[i];
+  P->mp_acc_derive[P->mp_acc_n]=mp.pass[i].site!=0xff?f_mp_site_derive[mp.pass[i].site]:0;++P->mp_acc_n;
  }
  if(!acc_ok){
   for(unsigned i=0;i<P->mp_acc_n;++i){int shared=0;for(unsigned j=0;j<P->mp_n;++j)if(P->mp_q[j]==P->mp_acc_q[i])shared=1;
@@ -725,7 +761,7 @@ static int mp_link(gl2_ctx *c,gl2_prog_obj *P){
   P->mp_acc_n=0;
   if(!n){mp_release(c,P);return -1;}
  }
- P->mp_blend_ok=blend_ok;P->mp_lut=lut;P->mp_lut.serial=++c->mp_lut_serial;   /* a relinked or reused program slot must not find the old program's table */
+ P->mp_blend_ok=blend_ok;P->mp_over=mp_over;P->mp_pos=mp_position_slot(P);P->mp_lut=lut;P->mp_lut.serial=++c->mp_lut_serial;   /* a relinked or reused program slot must not find the old program's table */
  return 0;
 }
 /* ---- lookup-table generation (see gl2fmp.inc) ---- */
@@ -898,7 +934,7 @@ int glGetUniformLocation(gl2_ctx *c, uint32_t p, const char *name) {
 }
 void glBindAttribLocation(gl2_ctx *c, uint32_t p, uint32_t index, const char *name) {
     gl2_prog_obj *P = prp(c, p); if (!P) return;
-    if (index >= 5) { err(c, GL_INVALID_VALUE); return; }
+    if (index >= GL2_MAX_VERTEX_ATTRIBS) { err(c, GL_INVALID_VALUE); return; }
     if (!name || (name[0] == 'g' && name[1] == 'l' && name[2] == '_')) { err(c, GL_INVALID_OPERATION); return; }
     for (uint32_t b = 0; b < P->nbind; ++b) {
         if (!scmp(P->bind_name[b], name)) { P->bind_loc[b] = (uint8_t)index; return; }
@@ -956,17 +992,17 @@ void glUniformMatrix2fv(gl2_ctx *c, int loc, int count, int transpose, const flo
     if (loc < 0 || (uint32_t)loc >= P->vs.nuni || P->vs.uni_cnt[loc] != 2 || count != 1) { err(c, GL_INVALID_OPERATION); return; }
     gl2_uniform_matrix2(&P->prog, loc, m);
 }
-void glEnableVertexAttribArray(gl2_ctx *c, uint32_t loc) { if (loc > 4) { err(c, GL_INVALID_VALUE); return; } c->attr[loc].enabled = 1; }
-void glDisableVertexAttribArray(gl2_ctx *c, uint32_t loc) { if (loc > 4) { err(c, GL_INVALID_VALUE); return; } c->attr[loc].enabled = 0; }
+void glEnableVertexAttribArray(gl2_ctx *c, uint32_t loc) { if (loc >= GL2_MAX_VERTEX_ATTRIBS) { err(c, GL_INVALID_VALUE); return; } c->attr[loc].enabled = 1; }
+void glDisableVertexAttribArray(gl2_ctx *c, uint32_t loc) { if (loc >= GL2_MAX_VERTEX_ATTRIBS) { err(c, GL_INVALID_VALUE); return; } c->attr[loc].enabled = 0; }
 static uint32_t attribute_bytes(uint32_t type){
  return type==GL_BYTE||type==GL_UNSIGNED_BYTE?1:type==GL_SHORT||type==GL_UNSIGNED_SHORT?2:type==GL_FLOAT||type==GL_FIXED?4:0;
 }
-void glVertexAttrib4f(gl2_ctx *c,uint32_t loc,float x,float y,float z,float w){if(loc>4){err(c,GL_INVALID_VALUE);return;}float *v=c->attr[loc].current;v[0]=x;v[1]=y;v[2]=z;v[3]=w;}
+void glVertexAttrib4f(gl2_ctx *c,uint32_t loc,float x,float y,float z,float w){if(loc>=GL2_MAX_VERTEX_ATTRIBS){err(c,GL_INVALID_VALUE);return;}float *v=c->attr[loc].current;v[0]=x;v[1]=y;v[2]=z;v[3]=w;}
 void glVertexAttrib1f(gl2_ctx *c,uint32_t loc,float x){glVertexAttrib4f(c,loc,x,0,0,1);}
 void glVertexAttrib2f(gl2_ctx *c,uint32_t loc,float x,float y){glVertexAttrib4f(c,loc,x,y,0,1);}
 void glVertexAttrib3f(gl2_ctx *c,uint32_t loc,float x,float y,float z){glVertexAttrib4f(c,loc,x,y,z,1);}
 void glVertexAttribPointer(gl2_ctx *c,uint32_t loc,int size,uint32_t type,int normalized,int stride,const void *ptr){
- if(loc>4||size<1||size>4||stride<0){err(c,GL_INVALID_VALUE);return;}
+ if(loc>=GL2_MAX_VERTEX_ATTRIBS||size<1||size>4||stride<0){err(c,GL_INVALID_VALUE);return;}
  uint32_t bytes=attribute_bytes(type);if(!bytes){err(c,GL_INVALID_ENUM);return;}
  gl2_attribute *a=&c->attr[loc];a->ptr=ptr;a->size=(uint32_t)size;a->type=type;a->normalized=normalized!=0;
  a->stride=stride?(uint32_t)stride:(uint32_t)size*bytes;a->buffer=c->array_buffer;
@@ -974,8 +1010,26 @@ void glVertexAttribPointer(gl2_ctx *c,uint32_t loc,int size,uint32_t type,int no
 void glBlendFunc(gl2_ctx *c,uint32_t s,uint32_t d){if(!((s<=1)||(s>=0x300&&s<=0x308))||!((d<=1)||(d>=0x300&&d<=0x307))){err(c,GL_INVALID_ENUM);return;}c->st.src=s;c->st.dst=d;gl2_invalidate_state_cache(c);}
 void glDepthFunc(gl2_ctx *c, uint32_t f) { if (f < 0x200 || f > 0x207) { err(c, GL_INVALID_ENUM); return; } c->st.depth_func = f; gl2_invalidate_state_cache(c); }
 void glDepthMask(gl2_ctx *c, int flag) { c->st.depth_write = flag != 0; gl2_invalidate_state_cache(c); }
-void glEnable(gl2_ctx *c, uint32_t cap) { if (cap == 0xBE2) c->st.blend = 1; else if (cap == 0xB71) c->st.depth_test = 1; else if (cap == GL_CULL_FACE) c->cull_enabled = 1; else if (cap == GL_SCISSOR_TEST) c->scissor_enabled = 1; else { err(c, GL_INVALID_ENUM); return; } gl2_invalidate_state_cache(c);  if (cap == GL_SCISSOR_TEST) sync_rotate(c); }
-void glDisable(gl2_ctx *c, uint32_t cap) { if (cap == 0xBE2) c->st.blend = 0; else if (cap == 0xB71) c->st.depth_test = 0; else if (cap == GL_CULL_FACE) c->cull_enabled = 0; else if (cap == GL_SCISSOR_TEST) c->scissor_enabled = 0; else { err(c, GL_INVALID_ENUM); return; } gl2_invalidate_state_cache(c);  if (cap == GL_SCISSOR_TEST) sync_rotate(c); }
+/* GLES 2.0 capabilities the MBX path has no hardware for: kept as state (glIsEnabled reports
+ * them) and have no effect on drawing. DITHER is on by default as the spec says; the MBX
+ * writes 16-bit colour with its own dither. */
+static uint32_t extra_cap(uint32_t cap) {
+    switch (cap) {
+    case 0x0BD0: return GL2_CAP_DITHER;
+    case 0x8037: return GL2_CAP_POLYGON_OFFSET_FILL;
+    case 0x0B90: return GL2_CAP_STENCIL_TEST;
+    case 0x809E: return GL2_CAP_SAMPLE_ALPHA_TO_COVERAGE;
+    case 0x80A0: return GL2_CAP_SAMPLE_COVERAGE;
+    default: return 0;
+    }
+}
+void glEnable(gl2_ctx *c, uint32_t cap) { uint32_t x = extra_cap(cap); if (x) { c->caps_extra |= x; return; } if (cap == 0xBE2) c->st.blend = 1; else if (cap == 0xB71) c->st.depth_test = 1; else if (cap == GL_CULL_FACE) c->cull_enabled = 1; else if (cap == GL_SCISSOR_TEST) c->scissor_enabled = 1; else { err(c, GL_INVALID_ENUM); return; } gl2_invalidate_state_cache(c);  if (cap == GL_SCISSOR_TEST) sync_rotate(c); }
+void glDisable(gl2_ctx *c, uint32_t cap) { uint32_t x = extra_cap(cap); if (x) { c->caps_extra &= ~x; return; } if (cap == 0xBE2) c->st.blend = 0; else if (cap == 0xB71) c->st.depth_test = 0; else if (cap == GL_CULL_FACE) c->cull_enabled = 0; else if (cap == GL_SCISSOR_TEST) c->scissor_enabled = 0; else { err(c, GL_INVALID_ENUM); return; } gl2_invalidate_state_cache(c);  if (cap == GL_SCISSOR_TEST) sync_rotate(c); }
+/* Blend equations: GLES 2.0 has ADD, SUBTRACT and REVERSE_SUBTRACT. The MBX TSP blends with
+ * ADD, which is what draws use; the others are accepted and kept as state. */
+static int blend_eq_ok(uint32_t m) { return m == 0x8006u || m == 0x800Au || m == 0x800Bu; }
+void glBlendEquationSeparate(gl2_ctx *c, uint32_t rgb, uint32_t alpha) { if (!blend_eq_ok(rgb) || !blend_eq_ok(alpha)) { err(c, GL_INVALID_ENUM); return; } c->blend_eq_rgb = rgb; c->blend_eq_alpha = alpha; }
+void glBlendEquation(gl2_ctx *c, uint32_t mode) { glBlendEquationSeparate(c, mode, mode); }
 void glCullFace(gl2_ctx *c, uint32_t mode) {
     if (mode != GL_FRONT && mode != GL_BACK && mode != GL_FRONT_AND_BACK) { err(c, GL_INVALID_ENUM); return; }
     c->cull_face = mode;
@@ -988,6 +1042,8 @@ int glIsEnabled(gl2_ctx *c, uint32_t cap) {
     if (cap == GL_CULL_FACE) return c->cull_enabled != 0;
     if (cap == 0xBE2) return c->st.blend != 0;
     if (cap == 0xB71) return c->st.depth_test != 0;
+    if (cap == GL_SCISSOR_TEST) return c->scissor_enabled != 0;
+    if (extra_cap(cap)) return (c->caps_extra & extra_cap(cap)) != 0;
     err(c, GL_INVALID_ENUM); return 0;
 }
 void glViewport(gl2_ctx *c, int x, int y, int w, int h) { if (w < 0 || h < 0) { err(c, GL_INVALID_VALUE); return; } if (x < -32768) x = -32768; if (x > 32767) x = 32767; if (y < -32768) y = -32768; if (y > 32767) y = 32767; c->vp_x = x; c->vp_y = y; c->vp_w = (uint32_t)w; c->vp_h = (uint32_t)h; sync_rotate(c); gl2_invalidate_state_cache(c); }
@@ -1044,6 +1100,21 @@ void glBindBuffer(gl2_ctx *c, uint32_t target, uint32_t name) {
     }
     if (!b) { err(c, GL_OUT_OF_MEMORY); return; }
     b->used = 1; *binding = name;
+}
+/* buffer stores: word at a time when both sides are word-aligned (the SDK builds without
+ * unaligned access), bytes otherwise */
+static int buf_same(const uint8_t *a, const void *bv, uint32_t n) {
+    const uint8_t *b = bv; uint32_t i = 0;
+    if ((((uintptr_t)a | (uintptr_t)b) & 3u) == 0)
+        for (; i + 4u <= n; i += 4u) if (*(const uint32_t *)(const void *)(a + i) != *(const uint32_t *)(const void *)(b + i)) return 0;
+    for (; i < n; ++i) if (a[i] != b[i]) return 0;
+    return 1;
+}
+static void buf_copy(uint8_t *d, const uint8_t *s, uint32_t n) {
+    uint32_t i = 0;
+    if ((((uintptr_t)d | (uintptr_t)s) & 3u) == 0)
+        for (; i + 4u <= n; i += 4u) *(uint32_t *)(void *)(d + i) = *(const uint32_t *)(const void *)(s + i);
+    for (; i < n; ++i) d[i] = s[i];
 }
 static uint8_t *buf_data(gl2_ctx *c, gl2_buffer *b) {
 #ifdef GL2_BUFFER_POOL_BYTES
@@ -1104,7 +1175,7 @@ void glDeleteBuffers(gl2_ctx *c, int n, const uint32_t *names) {
         gl2_buffer *b = buffer_named(c, names[k]); if (!b) continue;
         if (c->array_buffer == b->name) c->array_buffer = 0;
         if (c->element_buffer == b->name) c->element_buffer = 0;
-        for (uint32_t a = 0; a < 5; ++a) if (c->attr[a].buffer == b->name) {
+        for (uint32_t a = 0; a < GL2_MAX_VERTEX_ATTRIBS; ++a) if (c->attr[a].buffer == b->name) {
             c->attr[a].buffer = 0; c->attr[a].ptr = 0;
         }
         b->reserved = b->used = b->size = 0;
@@ -1118,6 +1189,11 @@ void glBufferData(gl2_ctx *c, uint32_t target, intptr_t size, const void *data, 
     if (size < 0) { err(c, GL_INVALID_VALUE); return; }
     if (usage != GL_STATIC_DRAW && usage != GL_DYNAMIC_DRAW && usage != GL_STREAM_DRAW) { err(c, GL_INVALID_ENUM); return; }
     gl2_buffer *b = bound_buffer(c, target); if (!b) return;
+    /* The same contents again (Clash of Clans re-specifies its static 128 KB quad index
+     * buffer every frame): the store already holds them, so nothing changes, not even gen. */
+    if (data && size > 0 && b->size == (uint32_t)size && buf_same(buf_data(c, b), data, (uint32_t)size)) {
+        b->usage = usage; return;
+    }
 #ifdef GL2_BUFFER_POOL_BYTES
     if (buf_pool_alloc(c, b, (uint32_t)size)) { err(c, GL_OUT_OF_MEMORY); return; }
 #else
@@ -1125,16 +1201,15 @@ void glBufferData(gl2_ctx *c, uint32_t target, intptr_t size, const void *data, 
 #endif
     uint8_t *dst = buf_data(c, b);
     const uint8_t *p = data;
-    for (uint32_t i = 0; i < (uint32_t)size; ++i) dst[i] = p ? p[i] : 0;
+    if (p) buf_copy(dst, p, (uint32_t)size);
+    else for (uint32_t i = 0; i < (uint32_t)size; ++i) dst[i] = 0;
     b->size = (uint32_t)size; b->usage = usage; b->gen = ++c->buffer_gen;
 }
 void glBufferSubData(gl2_ctx *c, uint32_t target, intptr_t offset, intptr_t size, const void *data) {
     if (offset < 0 || size < 0 || (size && !data)) { err(c, GL_INVALID_VALUE); return; }
     gl2_buffer *b = bound_buffer(c, target); if (!b) return;
     if ((uintptr_t)offset > b->size || (uintptr_t)size > b->size - (uintptr_t)offset) { err(c, GL_INVALID_VALUE); return; }
-    uint8_t *dst = buf_data(c, b);
-    const uint8_t *p = data;
-    for (uint32_t i = 0; i < (uint32_t)size; ++i) dst[(uint32_t)offset + i] = p[i];
+    buf_copy(buf_data(c, b) + (uint32_t)offset, data, (uint32_t)size);
     b->gen = ++c->buffer_gen;
 }
 int glGetBufferParameteriv(gl2_ctx *c, uint32_t target, uint32_t pname) {
@@ -1370,13 +1445,13 @@ static int draw_gather(gl2_ctx *c, gl2_prog_obj *P, uint32_t mode, int count, co
             gl2_vertex_view views[5]={{pos,4},{normals,4},{col,4},{uv0,2},{uv1,2}};
             unsigned widths[5]={4,P->prog.normal_input,(!P->prog.omit_colour&&!P->prog.has_constp)?4u:0u,2,P->prog.uv1_input};
             for(unsigned slot=0;slot<5;++slot){
-                unsigned width=widths[slot];if(!width)continue;const gl2_attribute *a=&c->attr[slot];
-                if((active&(1u<<slot))&&a->enabled&&a->type==GL_FLOAT&&a->size>=width&&!(a->stride&3u)){
-                    const uint8_t *last=attribute_at(c,slot,maximum);if(!last)return -1;
-                    const uint8_t *first=attribute_at(c,slot,indices[0]);if(!first)return -1;
+                unsigned width=widths[slot];if(!width)continue;const unsigned loc=P->attr_bind[slot];const gl2_attribute *a=&c->attr[loc];
+                if((active&(1u<<loc))&&a->enabled&&a->type==GL_FLOAT&&a->size>=width&&!(a->stride&3u)){
+                    const uint8_t *last=attribute_at(c,loc,maximum);if(!last)return -1;
+                    const uint8_t *first=attribute_at(c,loc,indices[0]);if(!first)return -1;
                     if(!((uintptr_t)first&3u)){views[slot].data=(const float *)first;views[slot].stride=a->stride/4u;continue;}
                 }
-                if(gather_attribute(c,slot,active,indices,(unsigned)count,width,views[slot].stride,(float *)views[slot].data,maximum))return -1;
+                if(gather_attribute(c,loc,active,indices,(unsigned)count,width,views[slot].stride,(float *)views[slot].data,maximum))return -1;
             }
             const void *source=0;uint32_t words=c->submit_parts?gl2_native_vertex_words(&P->prog,views,&source):0;
             if(words){
@@ -1532,7 +1607,7 @@ static void draw_stream_i(gl2_ctx *c,gl2_prog_obj *p,uint32_t mode,uint32_t coun
      * the wrong array (OpenLara's GUI binds aLight, input slot 2, to location 4) and the
      * draw was dropped without an error. */
     for(uint32_t i=0;i<p->vs.nattr;++i){uint32_t s=p->vs.attr_slot[i];active|=1u<<(s<5?p->attr_bind[s]:s);}
-    for(unsigned loc=0;loc<5;++loc)if((active&(1u<<loc))&&c->attr[loc].enabled&&!attribute_at(c,loc,maximum)){err(c,GL_INVALID_OPERATION);return;}
+    for(unsigned loc=0;loc<GL2_MAX_VERTEX_ATTRIBS;++loc)if((active&(1u<<loc))&&c->attr[loc].enabled&&!attribute_at(c,loc,maximum)){err(c,GL_INVALID_OPERATION);return;}
     if(sequential&&draw_direct_range(c,p,mode,base,count,active))return;
     uint32_t limit=256u;
     if(!c->soft_target){
@@ -1639,9 +1714,89 @@ static void draw_elements_1(gl2_ctx *c, uint32_t mode, int count, uint32_t type,
     }
     draw_stream(c,p,mode,(uint32_t)count,src,type,0);
 }
+/* The VGP input slot gl_Position is an affine function of, from the data flow of the (straight
+ * line) vertex program; 0xff when it reads no input or more than one, or a nonlinear function of
+ * one (a product of two values that depend on it, reciprocal, min/max, compare, exp). */
+static uint8_t mp_position_slot(const gl2_prog_obj *P){
+ enum{NL=0x100u};uint16_t tmp[16]={0},pos=0;
+ for(uint32_t pc=0;pc<P->vs.ncode;++pc){
+  uint32_t a=P->vs.code[pc][0],b=P->vs.code[pc][1],op=a&31u,dst=b>>26;
+  unsigned ns=op==3u?3u:(op==1u||op==5u||op==6u||op==19u)?1u:2u;uint16_t s[3]={0,0,0},u=0;
+  for(unsigned q=0;q<ns;++q){unsigned kind=b>>(16+2*q)&3u,idx=b>>(4*q)&15u;s[q]=kind==0u?(uint16_t)(1u<<(idx&7u)):kind==2u?tmp[idx]:0u;u|=s[q];}
+  int lin=op==1u||op==2u||((op==3u||op==4u||op==7u||op==8u)&&!(s[0]&&s[1]));
+  if(u&&!lin)u|=NL;
+  if(dst>=16u&&dst<32u)tmp[dst-16u]=(b>>22&15u)==15u?u:(uint16_t)(tmp[dst-16u]|u);   /* a partial write keeps what the other lanes depend on */
+  else if(dst==0u)pos|=u;
+ }
+ if(!pos||(pos&NL)||(pos&(pos-1u)))return 0xffu;
+ uint8_t s=0;while(!(pos>>s&1u))++s;return s;
+}
+#ifndef GL2_MP_RUNS
+#define GL2_MP_RUNS 1   /* 0: every pass over the whole draw (wrong where its primitives overlap) */
+#endif
+#ifndef GL2_MP_RUN_BOXES
+#define GL2_MP_RUN_BOXES 16u
+#endif
+/* Primitives of one draw that overlap on screen must each get all the passes before the next one
+ * draws: pass 1 of the portrait over a card darkens the card, pass 2 adds the portrait; run pass by
+ * pass over the whole draw, pass 2 adds the card's term again on top of the portrait (Clash of
+ * Clans' greyed troop buttons: card and portrait in one draw, about +130/255). mp_draw therefore
+ * splits a triangle list into runs whose primitives cannot overlap and draws all passes per run.
+ * A piece is a chain of triangles sharing a vertex with the one before (a sprite quad); pieces join
+ * a run while their position bounding boxes (in the attribute's plane, which the affine position
+ * maps to the screen one to one) are disjoint from every box in it. Touching boxes count as
+ * overlapping. Without provably planar affine positions each piece is a run of its own. Returns
+ * the end (in indices) of the run starting at index start. */
+static int mp_run_end(gl2_ctx *c,const gl2_prog_obj *P,uint32_t mode,int first,int count,uint32_t type,const void *indices,int elements,int start){
+ if(mode!=GL_TRIANGLES||count<6||count-start<6)return count;
+ const uint8_t *ix=0;
+ if(elements){
+  if(type!=GL_UNSIGNED_BYTE&&type!=GL_UNSIGNED_SHORT)return count;
+  uint32_t isz=type==GL_UNSIGNED_BYTE?1u:2u,bytes=(uint32_t)count*isz;uintptr_t off=(uintptr_t)indices;
+  if(c->element_buffer){gl2_buffer *b=buffer_named(c,c->element_buffer);if(!b||!b->used||off>b->size||bytes>b->size-off)return count;ix=buf_data(c,b)+off;}
+  else{if(!indices)return count;ix=indices;}
+ }else if(first<0)return count;
+ /* the position attribute, when the boxes mean something */
+ const gl2_attribute *pa=0;const uint8_t *pbase=0;uint32_t plimit=0;
+ if(P->mp_pos!=0xffu){
+  uint32_t loc=P->mp_pos<5u?P->attr_bind[P->mp_pos]:P->mp_pos;
+  if(loc<GL2_MAX_VERTEX_ATTRIBS){const gl2_attribute *a=&c->attr[loc];uint32_t ab=a->size*attribute_bytes(a->type);
+   if(a->enabled&&a->size==2u&&ab&&a->stride){
+    if(a->buffer){gl2_buffer *b=buffer_named(c,a->buffer);uintptr_t base=(uintptr_t)a->ptr;
+     if(b&&b->used&&base<=b->size&&ab<=b->size-base){pa=a;pbase=buf_data(c,b)+base;plimit=(b->size-(uint32_t)base-ab)/a->stride+1u;}}
+    else if(a->ptr){pa=a;pbase=a->ptr;plimit=UINT32_MAX;}}}
+ }
+ float box[GL2_MP_RUN_BOXES][4];unsigned nbox=0;
+ int t=start;
+ while(t+3<=count){
+  /* one piece: triangles from t while each shares an index with the one before */
+  uint32_t prev[3]={0,0,0},cur[3];int e=t;float bx[4]={0,0,0,0};int boxed=pa!=0,firstv=1;
+  for(;;){
+   for(unsigned k=0;k<3;++k){uint32_t i=(uint32_t)(e+(int)k);cur[k]=ix?(type==GL_UNSIGNED_BYTE?ix[i]:(uint32_t)(ix[2u*i]|ix[2u*i+1u]<<8)):(uint32_t)first+i;}
+   if(e>t){int share=0;for(unsigned k=0;k<3;++k)for(unsigned j=0;j<3;++j)share|=cur[k]==prev[j];if(!share)break;}
+   for(unsigned k=0;k<3&&boxed;++k){
+    if(cur[k]>=plimit){boxed=0;break;}
+    const uint8_t *v=pbase+(uintptr_t)cur[k]*pa->stride;float x=component(pa,v,0),y=component(pa,v,1);
+    if(firstv){bx[0]=bx[1]=x;bx[2]=bx[3]=y;firstv=0;}
+    else{if(x<bx[0])bx[0]=x;if(x>bx[1])bx[1]=x;if(y<bx[2])bx[2]=y;if(y>bx[3])bx[3]=y;}
+   }
+   for(unsigned k=0;k<3;++k)prev[k]=cur[k];
+   e+=3;if(e+3>count)break;
+  }
+  if(t>start){
+   if(!boxed||nbox==GL2_MP_RUN_BOXES)return t;
+   for(unsigned i=0;i<nbox;++i)if(!(bx[1]<box[i][0]||box[i][1]<bx[0]||bx[3]<box[i][2]||box[i][3]<bx[2]))return t;   /* NaN: overlapping */
+  }else if(!boxed)return e;
+  for(unsigned k=0;k<4;++k)box[nbox][k]=bx[k];
+  ++nbox;
+  t=e;
+ }
+ return count;
+}
 /* A multi-pass program: the same draw once per pass program. Pass 1 keeps the application's
  * state; later passes blend into what it left (add, multiply or invert), without depth writes and
- * with a depth test that accepts the depth pass 1 wrote. */
+ * with a depth test that accepts the depth pass 1 wrote. Triangle lists go in runs of primitives
+ * that cannot overlap, all passes per run (mp_run_end). */
 static void mp_draw(gl2_ctx *c,gl2_prog_obj *P,uint32_t mode,int first,int count,uint32_t type,const void *indices,int elements){
     const gl2_state st=c->st;const uint32_t cur_prog=c->cur;float kv=0;
     uint32_t lut=0;
@@ -1652,13 +1807,17 @@ static void mp_draw(gl2_ctx *c,gl2_prog_obj *P,uint32_t mode,int first,int count
     }
     /* an additive (ONE/ONE) draw of a product with a dot product: the destination-alpha list */
     const int acc=st.blend&&st.src==1&&st.dst==1&&P->mp_acc_n>0;
-    const unsigned np=acc?P->mp_acc_n:P->mp_n;const uint8_t *qs=acc?P->mp_acc_q:P->mp_q,*ops=acc?P->mp_acc_op:P->mp_op,*sms=acc?P->mp_acc_sampler:P->mp_sampler;
+    const unsigned np=acc?P->mp_acc_n:P->mp_n;const uint8_t *qs=acc?P->mp_acc_q:P->mp_q,*ops=acc?P->mp_acc_op:P->mp_op,*sms=acc?P->mp_acc_sampler:P->mp_sampler;const uint32_t *drv=acc?P->mp_acc_derive:P->mp_derive;
     if(!acc&&!P->mp_n){err(c,GL_INVALID_OPERATION);return;}   /* only an additive (ONE/ONE) draw can run this shader */
     if(st.blend&&!acc){
-        int ok=P->mp_blend_ok&&((st.src==0x302&&(st.dst==0x303||st.dst==1))||(st.src==1&&(st.dst==1||st.dst==0x303)));
+        int ok=P->mp_blend_ok&&((st.src==0x302&&P->mp_blend_ok==1&&(st.dst==0x303||st.dst==1))||(st.src==1&&(st.dst==1||st.dst==0x303)));
         if(P->mp_n>1&&!ok){err(c,GL_INVALID_OPERATION);return;}
         kv=st.src==0x302?1.f:0.f;
     }
+    const uint32_t isz=type==GL_UNSIGNED_BYTE?1u:2u;
+    int start=0;
+    do{
+    const int end=GL2_MP_RUNS&&np>1u?mp_run_end(c,P,mode,first,count,type,indices,elements,start):count;
     for(unsigned i=0;i<np;++i){
         gl2_prog_obj *Q=&c->pr[qs[i]];
         for(uint32_t u=0;u<Q->prog.nuni;++u){
@@ -1668,8 +1827,16 @@ static void mp_draw(gl2_ctx *c,gl2_prog_obj *P,uint32_t mode,int first,int count
             else if(s&&P->prog.uset[s-1]){for(unsigned r=0;r<4;++r)for(unsigned k=0;k<4;++k)Q->prog.uval[u][r][k]=P->prog.uval[s-1][r][k];if(!Q->prog.uset[u]){Q->prog.uset[u]=1;Q->prog.clay_valid=0;}}
         }
         const uint32_t bind1=c->texture_binding[1],man1=c->texture_managed[1];
+        uint32_t lend_unit=2,lend_old=0;
         if(sms[i]==0xfe){Q->sampler_unit[0]=1;c->texture_binding[1]=lut;c->texture_managed[1]=1;}   /* this pass reads the lookup table: lend it unit 1 */
-        else if(sms[i]!=0xff)Q->sampler_unit[0]=P->sampler_unit[sms[i]];
+        else if(sms[i]!=0xff){
+            Q->sampler_unit[0]=P->sampler_unit[sms[i]];
+            if(drv[i]){   /* a channel factor: lend the unit the derived copy of its texture */
+                uint32_t u=Q->sampler_unit[0]&1u,d=gl2_texture_derived(c,c->texture_binding[u],drv[i]-1u);
+                if(!d){err(c,GL_OUT_OF_MEMORY);c->st=st;c->cur=cur_prog;gl2_invalidate_state_cache(c);return;}
+                lend_unit=u;lend_old=c->texture_binding[u];c->texture_binding[u]=d;
+            }
+        }
         c->st=st;
         if(acc){
             unsigned op=ops[i];
@@ -1677,6 +1844,10 @@ static void mp_draw(gl2_ctx *c,gl2_prog_obj *P,uint32_t mode,int first,int count
             if(op==MP_SETA||op==MP_ADD){c->st.src=1;c->st.dst=1;}
             else if(op==MP_MULA){c->st.src=0;c->st.dst=0x300;}
             else{c->st.src=0x304;c->st.dst=1;}
+        }
+        else if(i&&P->mp_over&&st.blend){   /* each pass carries its own alpha: blend it like the draw */
+            c->st.depth_write=0;
+            if(st.depth_test&&st.depth_write){if(st.depth_func==0x201)c->st.depth_func=0x203;else if(st.depth_func==0x204)c->st.depth_func=0x206;}
         }
         else if(i){
             unsigned op=ops[i];
@@ -1690,9 +1861,12 @@ static void mp_draw(gl2_ctx *c,gl2_prog_obj *P,uint32_t mode,int first,int count
             else{c->st.src=1;c->st.dst=1;}
         }
         c->cur=qs[i];c->mp_later=i>0||acc;gl2_invalidate_state_cache(c);
-        if(elements)draw_elements_1(c,mode,count,type,indices);else draw_arrays_1(c,mode,first,count);
+        if(elements)draw_elements_1(c,mode,end-start,type,(const void *)((uintptr_t)indices+(uintptr_t)start*isz));else draw_arrays_1(c,mode,first+start,end-start);
+        if(lend_unit<2)c->texture_binding[lend_unit]=lend_old;
         c->texture_binding[1]=bind1;c->texture_managed[1]=man1;
     }
+    start=end;
+    }while(start<count);
     c->st=st;c->cur=cur_prog;c->mp_later=0;gl2_invalidate_state_cache(c);
 }
 void glDrawArrays(gl2_ctx *c, uint32_t mode, int first, int count) {
@@ -1706,11 +1880,15 @@ void glDrawElements(gl2_ctx *c, uint32_t mode, int count, uint32_t type, const v
 /* ---------------------------------------------------------------- queries */
 static unsigned query_int(gl2_ctx *c, uint32_t pname, int *v) {
     switch (pname) {
+    case 0x8009u: v[0] = (int)c->blend_eq_rgb; return 1;     /* GL_BLEND_EQUATION(_RGB) */
+    case 0x883Du: v[0] = (int)c->blend_eq_alpha; return 1;   /* GL_BLEND_EQUATION_ALPHA */
+    case 0x80C8u: case 0x80CAu: v[0] = (int)c->st.dst; return 1;   /* GL_BLEND_DST_RGB / _ALPHA (one blend function) */
+    case 0x80C9u: case 0x80CBu: v[0] = (int)c->st.src; return 1;   /* GL_BLEND_SRC_RGB / _ALPHA */
     case GL_MAX_TEXTURE_SIZE: v[0] = GL2_MAX_TEXTURE_SIZE; return 1;
     case GL_MAX_CUBE_MAP_TEXTURE_SIZE: v[0] = 0; return 1;
     case GL_MAX_TEXTURE_IMAGE_UNITS: v[0] = 2; return 1;
     case GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS: v[0] = 2; return 1;
-    case GL_MAX_VERTEX_ATTRIBS: v[0] = 5; return 1;
+    case GL_MAX_VERTEX_ATTRIBS: v[0] = (int)GL2_MAX_VERTEX_ATTRIBS; return 1;
     case GL_MAX_VERTEX_UNIFORM_VECTORS: v[0] = VSC_MAX_UNI; return 1;
     case GL_MAX_VARYING_VECTORS: v[0] = 4; return 1;
     case GL_MAX_FRAGMENT_UNIFORM_VECTORS: v[0] = 16; return 1;
@@ -1839,7 +2017,7 @@ static void fb_unbind(gl2_ctx *c) {
      * target. A native adapter begins its own GPU target and leaves
      * soft_target clear; that path updates the texture itself. */
     int software_target = c->soft_target == c->fbo_color && (c->soft_draws != c->fbo_soft_mark || c->fbo_soft_cleared);
-    if (software_target && t && t->defined && c->texture_cpu && t->size >= 16 && t->size <= GL2_MAX_FBO_SIZE)
+    if (software_target && t && t->defined && c->texture_cpu && t->size >= 16 && t->size <= GL2_FBO_SOFT_SIZE)
         (void)gl2_texture_store_argb(c, t, 0, 0, (int)t->size, (int)t->size, c->fbo_color, t->size, t->size, t->size);
     c->soft_target = c->fbo_saved.target; c->soft_depth = c->fbo_saved.depth;
     c->soft_width = c->fbo_saved.width; c->soft_height = c->fbo_saved.height;
@@ -1881,12 +2059,14 @@ void glBindFramebuffer(gl2_ctx *c, uint32_t target, uint32_t name) {
     c->fbo_saved.stride = c->soft_stride; c->fbo_saved.depth_initialized = c->soft_depth_initialized;
     c->fbo_active = name;
     sync_rotate(c);
-    c->soft_target = c->fbo_color; c->soft_depth = c->fbo_depth;
+    /* larger than the CPU scratch: GPU only (the native adapter opens its own target) */
+    int soft_fits = (uint32_t)w * (uint32_t)h <= GL2_FBO_SOFT_SIZE * GL2_FBO_SOFT_SIZE;
+    c->soft_target = soft_fits ? c->fbo_color : 0; c->soft_depth = soft_fits ? c->fbo_depth : 0;
     c->soft_width = (uint32_t)w; c->soft_height = (uint32_t)h; c->soft_stride = (uint32_t)w;
     c->soft_depth_initialized = 0;
     c->fbo_soft_mark = c->soft_draws; c->fbo_soft_cleared = 0;
     sync_rotate(c);
-    if (w > 0) {
+    if (w > 0 && soft_fits) {
         for (int i = 0; i < w * h; ++i) c->fbo_color[i] = 0;
         for (int i = 0; i < w * h; ++i) c->fbo_depth[i] = 1.f;
     }
@@ -2082,7 +2262,7 @@ void glReadPixels(gl2_ctx *c,int x,int y,int width,int height,uint32_t format,ui
     err(c,GL_INVALID_OPERATION);
 }
 void glCopyTexImage2D(gl2_ctx *c,uint32_t target,int level,uint32_t internalformat,int x,int y,int width,int height,int border){
-    if(border||width<=0||height<=0||width>GL2_MAX_FBO_SIZE||height>GL2_MAX_FBO_SIZE){err(c,GL_INVALID_VALUE);return;}
+    if(border||width<=0||height<=0||width>GL2_FBO_SOFT_SIZE||height>GL2_FBO_SOFT_SIZE){err(c,GL_INVALID_VALUE);return;}
     if(internalformat!=GL_RGBA&&internalformat!=GL_RGB){err(c,GL_INVALID_ENUM);return;}
     uint32_t pack=c->pack_alignment,unpack=c->unpack_alignment;
     c->pack_alignment=c->unpack_alignment=4;
@@ -2092,7 +2272,7 @@ void glCopyTexImage2D(gl2_ctx *c,uint32_t target,int level,uint32_t internalform
     c->pack_alignment=pack;c->unpack_alignment=unpack;
 }
 void glCopyTexSubImage2D(gl2_ctx *c,uint32_t target,int level,int xoffset,int yoffset,int x,int y,int width,int height){
-    if(width<=0||height<=0||width>GL2_MAX_FBO_SIZE||height>GL2_MAX_FBO_SIZE){err(c,GL_INVALID_VALUE);return;}
+    if(width<=0||height<=0||width>GL2_FBO_SOFT_SIZE||height>GL2_FBO_SOFT_SIZE){err(c,GL_INVALID_VALUE);return;}
     if(target!=GL_TEXTURE_2D){err(c,GL_INVALID_ENUM);return;}
     gl2_texture_obj *t=fb_texture(c,c->texture_binding[c->active_texture]);if(!t||!t->defined){err(c,GL_INVALID_OPERATION);return;}
     if(t->format!=GL_RGBA&&t->format!=GL_RGB){err(c,GL_INVALID_OPERATION);return;}

@@ -23,6 +23,15 @@
  * function of a texture sample (pow, step, a clamp that can bite inside the expression), a texture
  * coordinate that depends on another sample, more than one term that multiplies two lookups.
  * 8 bits per channel and a clamp to [0,1] after every pass apply, as on any fixed-function target. */
+/* Channel factors (T.r, T.g, T.b used as a scalar, e.g. tx.r * colour): the MBX has no channel swizzle,
+ * so such a factor reads a derived site, a copy of the texture with that channel in all four channels
+ * (gl2tex.c gl2_texture_derived, built once per texture upload). It is then an alpha-replicate factor.
+ * Blended draws whose alpha is a sum of terms (one per RGB term, e.g. a font's fill and outline masks):
+ * with GL2_MP_OVER each pass carries its own term's alpha and blends with the draw's own blend function
+ * ("over" in sequence). Exact where the terms do not cover the same pixels; otherwise an approximation. */
+#ifndef GL2_MP_OVER
+#define GL2_MP_OVER 1
+#endif
 #ifndef GL2_MP_INVERT
 #define GL2_MP_INVERT 1
 #endif
@@ -45,7 +54,8 @@ enum{MP_FIRST=0,MP_ADD,MP_MUL,MP_INV,MP_SETA,MP_MULA,MP_ADDDA,MP_SQ};
  *   MP_SETA again (GL2_MP_ACC_RESTORE)    alpha back to 1 */
 typedef struct{float c;uint16_t v;uint8_t n,at[4];}mp_mono;            /* c * v * product(at); at = site<<3 | complement<<2 | lane */
 typedef struct{uint8_t n,at[4],neg;float c[3];uint16_t v[3];}mp_group;  /* one RGB term; at = site<<3 | complement<<2 | (3 alpha replicate, 0 rgb) */
-typedef struct{uint8_t op,site,nat,at[2],scale,amode,usek;uint16_t v[3],va;}mp_pass; /* site 0xff: no texture; at = complement<<2 | sel */
+typedef struct{uint8_t op,site,nat,at[2],scale,amode,usek;uint16_t v[3],va;}mp_pass;
+static uint8_t mp_over;   /* passes blend "over" with their own alpha (GL2_MP_OVER) */ /* site 0xff: no texture; at = complement<<2 | sel */
 static struct{unsigned npass,nacc;mp_pass pass[MP_MAX_PASS+MP_ACC_MAX];   /* pass[npass .. npass+nacc): the additive list */uint8_t blend_ok,nsampler,sampler[2];char sampler_name[2][32];
  gl2_mp_lut lut;uint8_t lut_vary,lut_site;uint32_t lut_uniused;}mp;   /* lut.on: site lut_site is a lookup table over normalize(varying lut_vary) */
 static mp_mono mp_pool[MP_POOL],mp_lane[4][MP_LANE];static unsigned mp_top,mp_lane_n[4],mp_ng;static int mp_bad;static mp_group mp_g[MP_GROUPS];
@@ -99,7 +109,7 @@ static int mp_dot_site(uint16_t id,int bare,unsigned k){
  if(mp_dot_match(id,&ts,&a,B))return -1;
  if(f_mp_nsite>=F_MP_SITES)return -1;
  unsigned s=f_mp_nsite++;
- f_mp_site_sampler[s]=f_mp_site_sampler[ts];f_mp_site_uv[s][0]=f_mp_site_uv[ts][0];f_mp_site_uv[s][1]=f_mp_site_uv[ts][1];
+ f_mp_site_sampler[s]=f_mp_site_sampler[ts];f_mp_site_uv[s][0]=f_mp_site_uv[ts][0];f_mp_site_uv[s][1]=f_mp_site_uv[ts][1];f_mp_site_derive[s]=0;
  mp_dot_is[s]=1;mp_dot_bare[s]=(uint8_t)bare;mp_dot_k[s]=(uint8_t)k;mp_dot_a[s]=a;mp_dot_node[s]=id;for(unsigned k=0;k<3;++k)mp_dot_b[s][k]=B[k];
  return (int)s;
 }
@@ -291,7 +301,7 @@ static void mp_lut_pick(void){
   mp.lut.n=0;mp.lut_uniused=0;int ok=1;
   for(unsigned k=0;k<3&&ok;++k){int o=mp_lut_emit(outv[k],j,0);if(o<0)ok=0;else mp.lut.out[k]=(uint16_t)o;}
   if(!ok){mp.lut.n=0;continue;}
-  unsigned si=f_mp_nsite++;f_mp_site_sampler[si]=0xfe;f_mp_site_uv[si][0]=f_mp_site_uv[si][1]=1;
+  unsigned si=f_mp_nsite++;f_mp_site_sampler[si]=0xfe;f_mp_site_uv[si][0]=f_mp_site_uv[si][1]=1;f_mp_site_derive[si]=0;
   mp.lut_vary=(uint8_t)j;mp.lut_site=(uint8_t)si;mp.lut.on=1;
   for(unsigned k=0;k<3;++k)if(idx[k]>=0){
    mp_mono *t=&mp_lane[k][idx[k]];t->c=2;t->v=2;t->at[t->n++]=(uint8_t)(si<<3|k);
@@ -352,10 +362,18 @@ static int mp_build_ordinary(int alpha_ok,int asite,uint16_t va,int nneg,unsigne
  if(mp.npass>max_pass)return -1;
  /* alpha: the first pass writes it; adds contribute 0 (or the same vertex alpha when the draw blends) */
  mp_pass *p0=&mp.pass[0];
+ /* a first pass that samples nothing (its colour is all per-vertex/uniform) can sample the alpha's
+  * lookup just for its alpha: vec4(colour.rgb, t.a * colour.a). Clash of Clans' placement indicator
+  * is vec4(1,1,1, 0.625 * t.r) * constColor: without this its alpha became 1 and the overlay
+  * covered the whole map. */
+ if(alpha_ok&&asite>=0&&p0->site==0xffu&&!p0->nat&&p0->op==MP_FIRST&&!mp_dot_is[asite])p0->site=(uint8_t)asite;
  if(alpha_ok&&asite>=0&&p0->site!=asite){alpha_ok=0;va=2;asite=-1;}
  p0->va=va;p0->amode=(uint8_t)(asite>=0);
- mp.blend_ok=(uint8_t)(alpha_ok&&asite<0);
- for(unsigned i=1;i<mp.npass;++i){mp_pass *p=&mp.pass[i];if(p->op!=MP_ADD)mp.blend_ok=0;else if(alpha_ok&&asite<0){p->va=va;p->usek=1;}}
+ /* blend_ok 1: any of the supported blends; 2: premultiplied only (ONE, ONE_MINUS_SRC_ALPHA or ONE):
+  * the first pass carries a texture alpha, the adds after it write alpha 0 and do not read theirs */
+ mp.blend_ok=(uint8_t)(alpha_ok?(asite<0?1:2):0);
+ if(alpha_ok&&mp.npass==1)mp.blend_ok=1;   /* one pass is the whole result: every blend is exact */
+ for(unsigned i=1;i<mp.npass;++i){mp_pass *p=&mp.pass[i];if(p->op!=MP_ADD)mp.blend_ok=0;else if(alpha_ok&&asite<0){p->va=va;p->usek=1;}else if(alpha_ok){p->va=1;p->amode=0;p->usek=0;}}
  for(unsigned i=1;i<mp.npass;++i)if(mp.pass[i].op!=MP_ADD)for(unsigned j=1;j<mp.npass;++j)mp.pass[j].usek=0,mp.pass[j].va=(uint16_t)(mp.pass[j].op==MP_ADD?1:2);
  return f.error?-1:0;
 }
@@ -393,6 +411,73 @@ static void mp_build_additive(int nneg){
  if(ok&&mp.npass-base<=MP_ACC_MAX)mp.nacc=mp.npass-base;
  mp.npass=base;
 }
+/* A site that reads channel ch (0..2) of site s replicated into all four channels. */
+static int mp_derived_site(unsigned s,unsigned ch){
+ for(unsigned i=0;i<f_mp_nsite;++i)if(f_mp_site_derive[i]==ch+1u&&f_mp_site_sampler[i]==f_mp_site_sampler[s]&&f_mp_site_uv[i][0]==f_mp_site_uv[s][0]&&f_mp_site_uv[i][1]==f_mp_site_uv[s][1])return (int)i;
+ if(f_mp_nsite>=F_MP_SITES||f_mp_site_sampler[s]==0xfeu||mp_dot_is[s]||f_mp_site_derive[s])return -1;
+ unsigned d=f_mp_nsite++;
+ f_mp_site_sampler[d]=f_mp_site_sampler[s];f_mp_site_uv[d][0]=f_mp_site_uv[s][0];f_mp_site_uv[d][1]=f_mp_site_uv[s][1];f_mp_site_derive[d]=(uint8_t)(ch+1u);
+ mp_dot_is[d]=mp_dot_bare[d]=mp_dot_k[d]=0;
+ return (int)d;
+}
+#ifndef GL2_MP_LUMA
+#define GL2_MP_LUMA 1
+#endif
+/* A site that reads w0 r + w1 g + w2 b of site s (weights in 1/255) replicated into all four
+ * channels: derive code 4 | w0 << 8 | w1 << 16 | w2 << 24 (gl2_texture_derived). */
+static int mp_luma_site(unsigned s,uint32_t w){
+ uint32_t code=4u|w<<8;
+ for(unsigned i=0;i<f_mp_nsite;++i)if(f_mp_site_derive[i]==code&&f_mp_site_sampler[i]==f_mp_site_sampler[s]&&f_mp_site_uv[i][0]==f_mp_site_uv[s][0]&&f_mp_site_uv[i][1]==f_mp_site_uv[s][1])return (int)i;
+ if(f_mp_nsite>=F_MP_SITES||f_mp_site_sampler[s]==0xfeu||mp_dot_is[s]||f_mp_site_derive[s])return -1;
+ unsigned d=f_mp_nsite++;
+ f_mp_site_sampler[d]=f_mp_site_sampler[s];f_mp_site_uv[d][0]=f_mp_site_uv[s][0];f_mp_site_uv[d][1]=f_mp_site_uv[s][1];f_mp_site_derive[d]=code;
+ mp_dot_is[d]=mp_dot_bare[d]=mp_dot_k[d]=0;
+ return (int)d;
+}
+/* Terms of one lane that differ only in which colour channel of one lookup they read, with the
+ * same other factors (greyscale: 0.30 r + 0.59 g + 0.11 b, times the vertex colour): one term on a
+ * derived copy holding the weighted sum. Otherwise each channel needs its own full-size copy
+ * (three for a greyscale atlas). */
+static int mp_rest_same(const mp_mono *a,unsigned qa,const mp_mono *b,unsigned qb){
+ if(a->n!=b->n)return 0;
+ uint8_t ra[4],rb[4];unsigned n=0,m=0;
+ for(unsigned i=0;i<a->n;++i)if(i!=qa)ra[n++]=a->at[i];
+ for(unsigned i=0;i<b->n;++i)if(i!=qb)rb[m++]=b->at[i];
+ for(unsigned i=0;i<n;++i){unsigned j=0;for(;j<m;++j)if(rb[j]==ra[i]){rb[j]=0xffu;break;}if(j==m)return 0;}
+ return 1;
+}
+static void mp_luma_merge(unsigned lane){
+ mp_mono *L=mp_lane[lane];
+ for(unsigned i=0;i<mp_lane_n[lane];++i){
+  mp_mono *a=&L[i];if(a->c<=0)continue;
+  for(unsigned qa=0;qa<a->n;++qa){
+   unsigned la=a->at[qa]&3u,s=a->at[qa]>>3;
+   if(la>2u||(a->at[qa]&4u)||f_mp_site_derive[s]||mp_dot_is[s]||f_mp_site_sampler[s]==0xfeu)continue;
+   float c[3]={0,0,0};int idx[3]={-1,-1,-1};unsigned pos[3]={0,0,0};c[la]=a->c;idx[la]=(int)i;pos[la]=qa;
+   for(unsigned j=i+1;j<mp_lane_n[lane];++j){const mp_mono *b=&L[j];if(b->c<=0||b->v!=a->v)continue;
+    for(unsigned qb=0;qb<b->n;++qb){unsigned lb=b->at[qb]&3u;
+     if(lb>2u||idx[lb]>=0||(b->at[qb]&4u)||(b->at[qb]>>3)!=s||!mp_rest_same(a,qa,b,qb))continue;
+     c[lb]=b->c;idx[lb]=(int)j;pos[lb]=qb;break;}}
+   unsigned have=(idx[0]>=0)+(idx[1]>=0)+(idx[2]>=0);
+   if(have<2)continue;
+   float sum=c[0]+c[1]+c[2];uint32_t w[3],tot=0;
+   for(unsigned k=0;k<3;++k){w[k]=(uint32_t)(c[k]/sum*255.f+0.5f);tot+=w[k];}
+   while(tot>255u){for(unsigned k=0;k<3&&tot>255u;++k)if(w[k]){--w[k];--tot;}}
+   int d=mp_luma_site(s,w[0]|w[1]<<8|w[2]<<16);if(d<0)return;
+   a->at[qa]=(uint8_t)((unsigned)d<<3|3u);a->c=sum;
+   /* drop the merged terms (highest index first) */
+   for(int k=2;k>=0;--k){
+    int best=-1;
+    for(unsigned e=0;e<3;++e)if(idx[e]>(int)i&&(best<0||idx[e]>idx[best]))best=(int)e;
+    if(best<0)break;
+    unsigned r=(unsigned)idx[best];idx[best]=-1;
+    for(unsigned t=r+1;t<mp_lane_n[lane];++t)L[t-1]=L[t];
+    --mp_lane_n[lane];
+   }
+   (void)pos;break;
+  }
+ }
+}
 /* Parse source in multi-pass mode and build mp.pass[]. 0 on success; the node ids in mp stay valid
  * until the next fragment parse. */
 static int mp_analyse(const char *source,unsigned max_pass){
@@ -406,12 +491,20 @@ static int mp_analyse(const char *source,unsigned max_pass){
  f_value target=f_parse(source);f_mp=0;
  if(f.error)return -1;
  for(unsigned k=0;k<4;++k){if(f.nodes[target.v[k]].op==F_CLAMP)target.v[k]=f.nodes[target.v[k]].a;if(mp_lane_build(target.v[k],k))return -1;}
+ if(GL2_MP_LUMA)for(unsigned k=0;k<4;++k)mp_luma_merge(k);
  mp_lut_pick();
  if(f.error)return -1;
+ /* channels used as a scalar: channel l of site s read by another output lane (or by alpha) */
+ uint8_t bcast[F_MP_SITES]={0};
+ for(unsigned lane=0;lane<4;++lane)for(unsigned i=0;i<mp_lane_n[lane];++i){const mp_mono *m=&mp_lane[lane][i];
+  for(unsigned q=0;q<m->n;++q){unsigned l=m->at[q]&3u,s=m->at[q]>>3;if(l<3&&l!=lane)bcast[s]|=(uint8_t)(1u<<l);}}
  /* RGB lanes -> vector terms */
  for(unsigned lane=0;lane<3;++lane)for(unsigned i=0;i<mp_lane_n[lane];++i){
   const mp_mono *m=&mp_lane[lane][i];uint8_t key[4];
-  for(unsigned q=0;q<m->n;++q){unsigned l=m->at[q]&3u,base=m->at[q]&~3u;if(l==3)key[q]=(uint8_t)(base|3u);else if(l==lane)key[q]=(uint8_t)base;else return -1;}
+  for(unsigned q=0;q<m->n;++q){unsigned l=m->at[q]&3u,base=m->at[q]&~3u,s=m->at[q]>>3;
+   if(l==3)key[q]=(uint8_t)(base|3u);
+   else if(l==lane&&!(bcast[s]&(1u<<l)))key[q]=(uint8_t)base;
+   else{int d=mp_derived_site(s,l);if(d<0)return -1;key[q]=(uint8_t)((unsigned)d<<3|(base&4u)|3u);}}
   for(unsigned q=1;q<m->n;++q){uint8_t v=key[q];unsigned r=q;while(r&&key[r-1]>v){key[r]=key[r-1];--r;}key[r]=v;}
   unsigned gi=0;
   for(;gi<mp_ng;++gi){mp_group *g=&mp_g[gi];if(g->n!=m->n||g->neg!=(m->c<0))continue;unsigned q=0;for(;q<m->n;++q)if(g->at[q]!=key[q])break;if(q==m->n)break;}
@@ -419,15 +512,50 @@ static int mp_analyse(const char *source,unsigned max_pass){
   mp_group *g=&mp_g[gi];if(g->c[lane]!=0)return -1;
   g->c[lane]=m->c<0?-m->c:m->c;g->v[lane]=m->v;
  }
- /* alpha lane: one term, at most the alpha of one lookup */
+ /* alpha lane: one term, at most the alpha of one lookup (a channel factor reads its derived site) */
  int alpha_ok=1,asite=-1;uint16_t va=1;
+ mp_over=0;
+ /* alpha terms on the same lookups add up into one: T.a * c1.a + c2.a * T.a = T.a * (c1.a + c2.a) */
+ for(unsigned i=0;i<mp_lane_n[3];++i)for(unsigned j=i+1;j<mp_lane_n[3];){
+  mp_mono *a=&mp_lane[3][i],*b=&mp_lane[3][j];int same=a->n==b->n&&a->c>=0&&b->c>=0;
+  for(unsigned q=0;same&&q<a->n;++q)if(a->at[q]!=b->at[q])same=0;
+  if(!same){++j;continue;}
+  a->v=f_op(F_ADD,mp_scaled(a->c,a->v),mp_scaled(b->c,b->v));a->c=1;
+  for(unsigned k=j+1;k<mp_lane_n[3];++k)mp_lane[3][k-1]=mp_lane[3][k];
+  --mp_lane_n[3];
+ }
+ uint8_t akey[MP_LANE];
+ for(unsigned i=0;i<mp_lane_n[3];++i){const mp_mono *m=&mp_lane[3][i];akey[i]=0xffu;
+  if(m->n==1){unsigned l=m->at[0]&3u,s=m->at[0]>>3;
+   if(l==3)akey[i]=(uint8_t)(m->at[0]|3u);
+   else{int d=mp_derived_site(s,l);if(d>=0)akey[i]=(uint8_t)((unsigned)d<<3|(m->at[0]&4u)|3u);}}}
  if(mp_lane_n[3]==1){const mp_mono *m=&mp_lane[3][0];
-  if(m->c<0||m->n>1||(m->n==1&&(m->at[0]&7u)!=3u))alpha_ok=0;
-  else{va=mp_scaled(m->c,m->v);if(m->n)asite=m->at[0]>>3;}
- }else if(mp_lane_n[3]>1)alpha_ok=0;
+  if(m->c<0||m->n>1||(m->n==1&&akey[0]==0xffu))alpha_ok=0;
+  else{va=mp_scaled(m->c,m->v);if(m->n)asite=akey[0]>>3;}
+ }else if(mp_lane_n[3]>1){
+  alpha_ok=0;
+  /* GL2_MP_OVER: every alpha term matches one RGB term's lookup; each pass writes that term's alpha */
+  int over=GL2_MP_OVER&&mp_lane_n[3]==mp_ng;
+  for(unsigned i=0;over&&i<mp_lane_n[3];++i){const mp_mono *m=&mp_lane[3][i];if(m->c<0||akey[i]==0xffu||mp_g[i].neg)over=0;}
+  if(over){
+   uint8_t used=0;
+   for(unsigned i=0;over&&i<mp_lane_n[3];++i){unsigned gi=0;for(;gi<mp_ng;++gi)if(!(used&(1u<<gi))&&mp_g[gi].n==1&&mp_g[gi].at[0]==akey[i])break;
+    if(gi==mp_ng)over=0;else used|=(uint8_t)(1u<<gi);}
+   if(over)mp_over=1;
+  }
+ }
  if(!alpha_ok){va=2;asite=-1;}
  int nneg=0;for(unsigned i=0;i<mp_ng;++i)if(mp_g[i].neg)++nneg;
  if(mp_build_ordinary(alpha_ok,asite,va,nneg,max_pass)){mp.npass=0;mp.blend_ok=0;}
+ else if(mp_over){
+  /* each pass samples one lookup site: its alpha is the alpha term on that site */
+  int ok=1;
+  for(unsigned p=0;p<mp.npass&&ok;++p){mp_pass *ps=&mp.pass[p];if(ps->op!=MP_FIRST&&ps->op!=MP_ADD){ok=0;break;}
+   unsigned i=0;for(;i<mp_lane_n[3];++i)if(ps->site!=0xff&&(akey[i]>>3)==ps->site)break;
+   if(i==mp_lane_n[3]){ok=0;break;}
+   ps->va=mp_scaled(mp_lane[3][i].c,mp_lane[3][i].v);ps->amode=1;ps->usek=0;}
+  if(ok)mp.blend_ok=1;else mp_over=0;
+ }
  mp_build_additive(nneg);
  if(!mp.npass&&!mp.nacc)return -1;
  if(f.error)return -1;

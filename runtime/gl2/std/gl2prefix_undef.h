@@ -40,6 +40,8 @@
 #undef glVertexAttrib4f
 #undef glVertexAttribPointer
 #undef glBlendFunc
+#undef glBlendEquation
+#undef glBlendEquationSeparate
 #undef glDepthFunc
 #undef glDepthMask
 #undef glCullFace

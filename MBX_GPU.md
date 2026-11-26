@@ -179,7 +179,34 @@ geometry (`runtime/gl2/gl2fmp.inc`). The colour is rewritten as a sum of terms
   from the parent program at each draw.
 - With blending on, a multi-pass program draws only when every later pass is an add and alpha is
   per vertex (SRC_ALPHA/ONE_MINUS_SRC_ALPHA, SRC_ALPHA/ONE, ONE/ONE, ONE/ONE_MINUS_SRC_ALPHA);
-  otherwise the draw raises GL_INVALID_OPERATION.
+  otherwise the draw raises GL_INVALID_OPERATION. When the first pass carries a texture alpha
+  (`T.a * colour + ...`), premultiplied blends (ONE/ONE_MINUS_SRC_ALPHA, ONE/ONE) still draw: the
+  adds after it write alpha 0 and do not read theirs.
+- Channel factors (2026-11-23): a colour channel used as a scalar (`tx.r * c1 + tx.g * c2`, a
+  greyscale `dot(tx.rgb, w)`) reads a derived site, a copy of the texture with that channel in all
+  four channels (`gl2_texture_derived`, gl2tex.c: same size, storage and mip chain, built texel by
+  texel on first use, rebuilt after any write of the source, freed with it; PVRTC sources fail). The
+  GPU samples the copy like any texture. Alpha terms on the same lookups merge first
+  (`T.a * c1.a + c2.a * T.a`).
+- `GL2_MP_OVER` (default 1): when the alpha is a sum of terms, one per RGB term (a font's fill and
+  outline masks), each pass writes its own term's alpha and blends with the draw's own function, an
+  "over" in sequence. Exact where the terms do not cover the same pixels (fill and outline masks);
+  where they overlap it is an approximation. Host check: `python3 NanoOS/runtime/gl2/std/test_gl2chan.py`
+  (Clash of Clans' text and greyscale shaders within 1/255).
+
+- Overlapping primitives in one draw (2026-11-23): every pass of a primitive must land before the
+  next primitive that covers the same pixels draws. Running pass 1 over the whole draw and then
+  pass 2 over the whole draw adds the lower primitive's term on top of the upper one: Clash of
+  Clans draws a greyed troop button (card and portrait quads) in one draw, and the greyscale's add
+  pass put the card's luminance (about +130/255) on the portrait, nearly white on the iPod and in
+  NanoEmu. `mp_draw` now splits a `GL_TRIANGLES` draw into runs of primitives that cannot overlap
+  and draws all passes per run. Pieces are chains of triangles that share a vertex with the one
+  before (a sprite quad); a piece joins the run while its position bounding box is disjoint from
+  every box in it (touching counts as overlapping). Boxes are taken in the position attribute's
+  plane, used only when it has two components and the vertex program's `gl_Position` is an affine
+  function of that one input (data flow over the VGP code, `mp_position_slot`); otherwise each
+  piece is its own run. Strips and fans stay one run. `GL2_MP_RUNS=0` restores the old behaviour
+  for comparison. Host check: `runtime/gl2/std/test_gl2mprun.py`.
 
 Opt-in: `gl2_fragment_passes(ctx, mode)` / `gl2std_fragment_passes(mode)`, or build with
 `-DGL2_MP_MODE=<mode>`. The default is 0 (off): OpenLara and SHMUP pick a simpler shader when one

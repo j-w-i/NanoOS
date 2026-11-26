@@ -40,6 +40,10 @@ void glEnable(GLenum cap){GL2STD_PUMP;gl2x_glEnable(g_ctx,cap);}
 void glDisable(GLenum cap){GL2STD_PUMP;gl2x_glDisable(g_ctx,cap);}
 void glViewport(GLint x,GLint y,GLsizei w,GLsizei h){GL2STD_PUMP;gl2x_glViewport(g_ctx,x,y,w,h);}
 void glBlendFunc(GLenum s,GLenum d){GL2STD_PUMP;gl2x_glBlendFunc(g_ctx,s,d);}
+GLboolean glIsEnabled(GLenum cap){GL2STD_PUMP;return (GLboolean)(gl2x_glIsEnabled(g_ctx,cap)!=0);}
+void glBlendEquation(GLenum m){GL2STD_PUMP;gl2x_glBlendEquation(g_ctx,m);}
+void glBlendEquationSeparate(GLenum rgb,GLenum a){GL2STD_PUMP;gl2x_glBlendEquationSeparate(g_ctx,rgb,a);}
+void gl2std_texture_npot_scratch(void *buf,unsigned bytes){if(g_ctx)gl2_texture_npot_scratch(g_ctx,buf,bytes);}
 void glDepthFunc(GLenum f){GL2STD_PUMP;gl2x_glDepthFunc(g_ctx,f);}
 void glDepthMask(GLboolean f){GL2STD_PUMP;gl2x_glDepthMask(g_ctx,f);}
 void glCullFace(GLenum m){GL2STD_PUMP;gl2x_glCullFace(g_ctx,m);}
@@ -50,6 +54,12 @@ void glPixelStorei(GLenum p,GLint v){GL2STD_PUMP;gl2x_glPixelStorei(g_ctx,p,v);}
 GLenum glGetError(void){GL2STD_PUMP;return (GLenum)gl2x_glGetError(g_ctx);}
 unsigned gl2std_error_aux(void){return (unsigned)gl2_error_aux(g_ctx);}
 unsigned gl2std_error_site(void){return (unsigned)gl2_error_site(g_ctx);}
+void gl2std_texture_report(void (*line)(const char *)){if(g_ctx)gl2_texture_report(g_ctx,line);}
+extern uint32_t gl2_derived_builds;
+unsigned gl2std_derived_builds(void){return gl2_derived_builds;}
+extern uint32_t gl2_derived_us;
+unsigned gl2std_derived_us(void){return gl2_derived_us;}
+void gl2std_texture_stats(unsigned *used,unsigned *derived,unsigned *largest_free){uint32_t u=0,d=0,l=0;if(g_ctx)gl2_texture_stats(g_ctx,&u,&d,&l);if(used)*used=u;if(derived)*derived=d;if(largest_free)*largest_free=l;}
 void gl2std_fragment_passes(int mode){gl2_fragment_passes(g_ctx,mode);}
 int gl2std_program_passes(unsigned program){return gl2_program_passes(g_ctx,program);}
 int gl2std_program_passes_additive(unsigned program){return gl2_program_passes_additive(g_ctx,program);}

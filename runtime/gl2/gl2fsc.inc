@@ -24,7 +24,7 @@ static int f_tex_sampler=-1;  /* the one sampler texture2D uses */
 #define F_MP_SITE 128u
 #define F_MP_SITES 8u
 enum{FN_DIV=1,FN_MIN,FN_MAX,FN_ABS,FN_EXP,FN_SQRT,FN_RSQ,FN_FLOOR,FN_FRACT,FN_SIN,FN_COS,FN_SIGN,FN_STEP,FN_POW};   /* FN_POW: lookup tables only (no vertex form) */
-static int f_mp,f_lossy;static unsigned f_mp_nvary,f_mp_nsite;static char f_mp_vname[8][32],f_mp_uname[16][32];static uint8_t f_mp_vw[8],f_mp_uw[16],f_mp_site_sampler[F_MP_SITES];static uint16_t f_mp_site_uv[F_MP_SITES][2];
+static int f_mp,f_lossy;static unsigned f_mp_nvary,f_mp_nsite;static char f_mp_vname[8][32],f_mp_uname[16][32];static uint8_t f_mp_vw[8],f_mp_uw[16],f_mp_site_sampler[F_MP_SITES];static uint32_t f_mp_site_derive[F_MP_SITES];static uint16_t f_mp_site_uv[F_MP_SITES][2];
 static int f_fog_j=-1,f_fog_k;static uint8_t f_fog_mask;  /* fog factor folded per vertex (see gl2_fs_entry.fog_name) */
 /* t of a stripped mix(fog, colour, t) when it is one component of an extra varying: record it
  * as the fog fold (one varying component for all lanes) and report success. */
@@ -150,8 +150,8 @@ static f_value f_primary(void){
   if(!scmp(name,"texture2D")&&f_eq("(")){f_next();f_value s0=f_expr();f_eat(",");
    if(!f.error&&s0.kind!=2){f_fail("texture2D needs a sampler");return v;}
    if(f_mp){f_value uv=f_expr();f_eat(")");if(f.error)return v;if(uv.kind||uv.w<2){f_fail("texture2D needs a vec2 coordinate");return v;}
-    unsigned si=0;for(;si<f_mp_nsite;++si)if(f_mp_site_sampler[si]==s0.index&&f_mp_site_uv[si][0]==uv.v[0]&&f_mp_site_uv[si][1]==uv.v[1])break;
-    if(si==f_mp_nsite){if(si>=F_MP_SITES){f_fail("too many texture lookups");return v;}f_mp_site_sampler[si]=s0.index;f_mp_site_uv[si][0]=uv.v[0];f_mp_site_uv[si][1]=uv.v[1];++f_mp_nsite;}
+    unsigned si=0;for(;si<f_mp_nsite;++si)if(f_mp_site_sampler[si]==s0.index&&f_mp_site_uv[si][0]==uv.v[0]&&f_mp_site_uv[si][1]==uv.v[1]&&!f_mp_site_derive[si])break;
+    if(si==f_mp_nsite){if(si>=F_MP_SITES){f_fail("too many texture lookups");return v;}f_mp_site_sampler[si]=s0.index;f_mp_site_uv[si][0]=uv.v[0];f_mp_site_uv[si][1]=uv.v[1];f_mp_site_derive[si]=0;++f_mp_nsite;}
     v.w=4;for(unsigned k=0;k<4;++k)v.v[k]=f_intern(F_INPUT,F_MP_SITE+4*si+k,0,0);goto postfix;}
    if(f_tex_sampler<0)f_tex_sampler=s0.index;else if(f_tex_sampler!=s0.index){f_fail("fragment compiler currently supports one sampler");return v;}
    /* A single identifier (optionally swizzled) parses as before: a UV varying or a local
@@ -525,6 +525,19 @@ static uint16_t f_strip_mix(uint16_t id){
  if(n.op==F_SUB)return f_op(F_SUB,f_strip_mix(n.a),f_strip_mix(n.b));
  return id;
 }
+/* A shader with no colour varying that uses one other varying where a colour would be
+ * (texture2D(s, uv) * v_color): read that varying as the vertex colour. f_alias_colour rewrites
+ * its inputs to the colour's; link renames it in the GPU vertex shader (gl2_fs_entry.colour_name). */
+static uint16_t f_alias_colour(uint16_t id,unsigned j){
+ if(!id)return 0;
+ f_node n=f.nodes[id];
+ if(n.op==F_CONST)return id;
+ if(n.op==F_INPUT)return n.a>=F_EXTRA_BASE+4u*j&&n.a<F_EXTRA_BASE+4u*j+4u?f_intern(F_INPUT,n.a-F_EXTRA_BASE-4u*j,0,0):id;
+ uint16_t a=f_alias_colour(n.a,j),b=n.op==F_CLAMP?n.b:f_alias_colour(n.b,j);
+ if(a==n.a&&b==n.b)return id;
+ return n.op==F_ADD||n.op==F_MUL||n.op==F_SUB?f_op(n.op,a,b):f_intern(n.op,a,b,n.value);   /* f_op: canonical term order */
+}
+static unsigned f_extra_bit(unsigned j){unsigned a=F_EXTRA_BASE+4u*j;return 1u<<(8u+(a-8u)/4u);}
 static int compile_fragment(const char *source,gl2_fs_owned *out,char *log){
  int strip_used=0;f_mp=0;f_lossy=0;
  f.cursor=0;f.n=f.ns=f.nvary=f.nsampler=f.nuniform=f.depth=f.error=0;f_tex_sampler=-1;f_nfuncs=0;f_call_depth=0;f_scope=0;f_extra_n=0;f_fold_lane=4;for(unsigned k=0;k<4;++k)f_fold_j[k]=-1;f.log=log;f.out=out;for(unsigned i=0;i<F_TABLE;++i)f.table[i]=0;
@@ -542,6 +555,22 @@ static int compile_fragment(const char *source,gl2_fs_owned *out,char *log){
   /* last: only what the per-channel stages cannot express (run-dot3-2 measured the encoding) */
   else if(!f.error){for(unsigned k=0;k<4;++k)f_previous[k]=1;if(!f_lower_dot3(target,out->e.plan,alpha)){gpu=2;out->e.has_alpha=2;}}
 #endif
+ }
+ if(!gpu&&!(deps&0x0fu)&&(deps&~255u)){
+  int j=-1;for(unsigned q=0;q<f_extra_n;++q)if((deps&~255u)==f_extra_bit(q))j=(int)q;
+  int colour_slot=0;for(unsigned i=0;i<f.ns;++i)if(f.symbols[i].storage==1&&f.symbols[i].slot==1)colour_slot=1;
+  if(j>=0&&!colour_slot){
+   f_value at=target;for(unsigned k=0;k<4;++k)at.v[k]=f_alias_colour(target.v[k],(unsigned)j);
+   unsigned adeps=0;for(unsigned k=0;k<4;++k)adeps|=f_dependencies(at.v[k]);
+   if(!f.error&&(adeps&0xffu)&&!(adeps&~255u)){
+    for(unsigned k=0;k<4;++k)f_previous[k]=1;
+    if(!f_lower(at,out->e.plan[0],0,0)&&!f_lower(at,alpha[0],1,0))gpu=1;
+    else if(!f.error&&!f_lower_two(at,out->e.plan,alpha))gpu=2;
+    if(gpu){deps=adeps;scpy(out->colour_vary,f_extra_name[j],32);out->e.colour_name=out->colour_vary;out->e.needs_colour=1;
+     if(f_software(at,&out->software))return -1;}   /* the float path reads it as the colour too */
+   }
+   if(!gpu)f.error=0;
+  }
  }
  if(!gpu&&(deps&~255u)){
   f_value st=target;f_fog_j=-1;f_fog_k=0;f_fog_mask=0;for(unsigned k=0;k<4;++k){f_fold_j[k]=-1;f_fold_k[k]=0;}for(unsigned k=0;k<4;++k){f_fold_c[k]=1;f_fold_lane=k;st.v[k]=f_strip_mix(target.v[k]);}f_fold_lane=4;

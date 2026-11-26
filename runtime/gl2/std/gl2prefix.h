@@ -40,6 +40,8 @@
 #define glVertexAttrib4f gl2x_glVertexAttrib4f
 #define glVertexAttribPointer gl2x_glVertexAttribPointer
 #define glBlendFunc gl2x_glBlendFunc
+#define glBlendEquation gl2x_glBlendEquation
+#define glBlendEquationSeparate gl2x_glBlendEquationSeparate
 #define glDepthFunc gl2x_glDepthFunc
 #define glDepthMask gl2x_glDepthMask
 #define glCullFace gl2x_glCullFace

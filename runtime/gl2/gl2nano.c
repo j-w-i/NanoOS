@@ -56,6 +56,15 @@ static int write_guard(void *user) {
     if (!owned(b) || b->fault || b->cpu_active) return -1;
     return b->pending_valid || (b->frame_open && b->frame_draws);
 }
+/* gl2tex.c arena_reclaim: queued GPU work done, so retired texture storage is free. Not while
+ * the open frame has recorded draws (they are not on the GPU yet and may sample it). */
+static int texture_gpu_wait(void *user) {
+    gl2_nano *b=user;
+    if (!owned(b) || b->fault || b->cpu_active) return -1;
+    if (b->frame_open && b->frame_draws) return 1;
+    if (b->pending_valid && b->api->mbx_wait_done(50000u*GL2_WAIT_SCALE)) return -1;   /* idempotent: the frame's finish collects it again */
+    return 0;
+}
 static int texture_sync(void *user,void *cpu,uint32_t va,uint32_t bytes) {
     gl2_nano *b=user;
     /* Called after the write; tex_write_blocked decided it was safe while work is queued. */
@@ -177,6 +186,7 @@ int gl2_nano_open(gl2_nano *b,const struct nanoos_api *api,gl2_ctx *c,
 #endif
     if(GL2_NANO_ASYNC_FIFO&&NGAME_API_TABLE(api)>=24&&api->mbx_submit_parts_async&&api->mbx_fifo_sync&&api->mbx_fifo_pump){c->submit_parts_async=submit_parts_async;c->submit_sync=submit_sync;c->submit_pump=submit_pump;}
     c->texture_write_guard=write_guard;c->texture_write_guard_user=b;
+    c->texture_gpu_wait=texture_gpu_wait;c->texture_gpu_wait_user=b;
     b->pending_fbo_texture=0;b->gpu_alias=0;c->texture_write_force=0;c->texture_store_alias=0;c->texture_store_flush=0;
 #if defined(__arm__)
     gl2_nano_alias_state=0;
@@ -431,7 +441,7 @@ void gl2_nano_close(gl2_nano *b) {
     gl2_set_state_cache(b->ctx,0);
     b->ctx->soft_target=0;b->ctx->soft_depth=0;
     b->ctx->submit_parts=0;b->ctx->submit_parts_async=0;b->ctx->submit_sync=0;b->ctx->submit_pump=0;b->ctx->submit=deny_submit;b->ctx->submit_user=0;
-    b->ctx->texture_write_guard=deny;b->ctx->texture_write_guard_user=0;
+    b->ctx->texture_write_guard=deny;b->ctx->texture_write_guard_user=0;b->ctx->texture_gpu_wait=0;
     b->ctx->texture_sync=0;b->ctx->texture_sync_user=0;
     b->frame_open=b->completed=b->opened=b->pending_valid=0;b->pending_target=b->retired_target=0;b->pending_fbo_texture=0;owner=0;
     b->ctx->texture_store_alias=0;b->ctx->texture_store_flush=0;

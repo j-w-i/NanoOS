@@ -314,6 +314,21 @@ typedef char GLchar;
 #ifndef GL_BLEND
 #define GL_BLEND 0x0BE2
 #endif
+#ifndef GL_DITHER
+#define GL_DITHER 0x0BD0
+#endif
+#ifndef GL_STENCIL_TEST
+#define GL_STENCIL_TEST 0x0B90
+#endif
+#ifndef GL_POLYGON_OFFSET_FILL
+#define GL_POLYGON_OFFSET_FILL 0x8037
+#endif
+#ifndef GL_SAMPLE_ALPHA_TO_COVERAGE
+#define GL_SAMPLE_ALPHA_TO_COVERAGE 0x809E
+#endif
+#ifndef GL_SAMPLE_COVERAGE
+#define GL_SAMPLE_COVERAGE 0x80A0
+#endif
 #ifndef GL_ZERO
 #define GL_ZERO 0
 #endif
@@ -556,6 +571,19 @@ GL_API void GL_APIENTRY glEnable(GLenum cap);
 GL_API void GL_APIENTRY glDisable(GLenum cap);
 GL_API void GL_APIENTRY glViewport(GLint x, GLint y, GLsizei width, GLsizei height);
 GL_API void GL_APIENTRY glBlendFunc(GLenum sfactor, GLenum dfactor);
+#define GL_FUNC_ADD 0x8006
+#define GL_FUNC_SUBTRACT 0x800A
+#define GL_FUNC_REVERSE_SUBTRACT 0x800B
+#define GL_BLEND_EQUATION 0x8009
+#define GL_BLEND_EQUATION_RGB 0x8009
+#define GL_BLEND_EQUATION_ALPHA 0x883D
+#define GL_BLEND_DST_RGB 0x80C8
+#define GL_BLEND_SRC_RGB 0x80C9
+#define GL_BLEND_DST_ALPHA 0x80CA
+#define GL_BLEND_SRC_ALPHA 0x80CB
+GL_API GLboolean GL_APIENTRY glIsEnabled(GLenum cap);
+GL_API void GL_APIENTRY glBlendEquation(GLenum mode);
+GL_API void GL_APIENTRY glBlendEquationSeparate(GLenum modeRGB, GLenum modeAlpha);
 GL_API void GL_APIENTRY glDepthFunc(GLenum func);
 GL_API void GL_APIENTRY glDepthMask(GLboolean flag);
 GL_API void GL_APIENTRY glCullFace(GLenum mode);

@@ -70,6 +70,12 @@ void glDeleteTextures(gl2_ctx *c, int n, const uint32_t *names) {
             c->texture_binding[u] = 0; c->texture_managed[u] = 1;
         }
         t->reserved = t->used = t->defined = 0;
+        /* its derived channel copies go with it (a reused name must not find them) */
+        for (uint32_t i = 0; i < GL2_DERIVED_SLOTS; ++i) if (c->derived[i].src == names[k] || c->derived[i].name == names[k]) {
+            gl2_texture_obj *d = c->derived[i].name != names[k] ? named(c, c->derived[i].name) : 0;
+            if (d) d->reserved = d->used = d->defined = 0;
+            c->derived[i].src = c->derived[i].name = c->derived[i].ch = c->derived[i].version = 0;
+        }
     }
     gl2_invalidate_state_cache(c);
 }
@@ -149,9 +155,10 @@ static int tex_write_blocked(gl2_ctx *c, const gl2_texture_obj *t) {
 /* A deleted texture's object can be reused (new name, same object) while the GPU may
  * still sample its old storage. Defining level 0 of such a not-yet-defined object then
  * takes fresh arena storage instead of writing over the old region. */
+static int arena_retire(gl2_ctx *c, uint32_t off, uint32_t bytes);
 static void tex_fresh_storage(gl2_ctx *c, gl2_texture_obj *t) {
     if (t->defined || !t->gpu_ref || !c->texture_write_guard) return;
-    if (c->texture_write_guard(c->texture_write_guard_user) > 0) { t->arena_bytes = 0; t->gpu_ref = 0; }
+    if (c->texture_write_guard(c->texture_write_guard_user) > 0 && !arena_retire(c, t->arena_off, t->arena_bytes)) { t->arena_bytes = 0; t->gpu_ref = 0; }
 }
 static uint32_t storage_bytes(uint32_t storage);
 static uint32_t chain_bytes(uint32_t w, uint32_t h, uint32_t storage) {
@@ -166,14 +173,114 @@ static uint32_t chain_bytes(uint32_t w, uint32_t h, uint32_t storage) {
     }
     return total;
 }
+/* Arena allocation: first fit among the blocks in use, so a game that frees and loads
+ * atlases (Clash of Clans' shop and battle screens) reuses the space. A block is in use while
+ * its texture exists, or while the GPU may still sample it (gpu_ref: a deleted texture, or
+ * storage a texture left on a move) - those "retired" blocks are released once the GPU is
+ * seen idle. Textures hold level 0 only until a mip level is written (tex_grow). */
+#ifndef GL2_ARENA_RETIRED
+#define GL2_ARENA_RETIRED 32u
+#endif
+static struct { uint32_t off, bytes; } arena_retired[GL2_ARENA_RETIRED];
+static uint32_t arena_nretired;
+static int gpu_idle(gl2_ctx *c) { return !c->texture_write_guard || c->texture_write_guard(c->texture_write_guard_user) == 0; }
+static int arena_retire(gl2_ctx *c, uint32_t off, uint32_t bytes) {
+    if (!bytes || gpu_idle(c)) return 0;
+    if (arena_nretired == GL2_ARENA_RETIRED) return -1;
+    arena_retired[arena_nretired].off = off; arena_retired[arena_nretired].bytes = bytes; ++arena_nretired;
+    return 0;
+}
+static int arena_held(const gl2_texture_obj *o) { return o->arena_bytes && (o->reserved || o->gpu_ref); }
+static int overlaps_block(uint32_t a, uint32_t an, uint32_t b, uint32_t bn) { return a < b + bn && b < a + an; }
+/* is [off, off+bytes) free of every block in use, other than skip's own? */
+static int arena_free(gl2_ctx *c, const gl2_texture_obj *skip, uint32_t off, uint32_t bytes) {
+    if (off > GL2_TEXTURE_ARENA_BYTES || bytes > GL2_TEXTURE_ARENA_BYTES - off) return 0;
+    for (uint32_t i = 0; i < GL2_MAX_TEXTURES; ++i) {
+        const gl2_texture_obj *o = &c->textures[i];
+        if (o != skip && arena_held(o) && overlaps_block(off, bytes, o->arena_off, o->arena_bytes)) return 0;
+    }
+    for (uint32_t i = 0; i < arena_nretired; ++i) if (overlaps_block(off, bytes, arena_retired[i].off, arena_retired[i].bytes)) return 0;
+    return 1;
+}
+static int arena_find(gl2_ctx *c, const gl2_texture_obj *skip, uint32_t bytes, uint32_t *out) {
+    if (gpu_idle(c)) {   /* nothing queued samples anything: retired blocks and GPU refs go */
+        arena_nretired = 0;
+        if (c->texture_gpu_refs) { for (uint32_t i = 0; i < GL2_MAX_TEXTURES; ++i) c->textures[i].gpu_ref = 0; c->texture_gpu_refs = 0; }
+    }
+    uint32_t best = UINT32_MAX;
+    if (arena_free(c, skip, 0, bytes)) best = 0;
+    for (uint32_t i = 0; i < GL2_MAX_TEXTURES + arena_nretired; ++i) {   /* candidates: the end of each block */
+        uint32_t end;
+        if (i < GL2_MAX_TEXTURES) { const gl2_texture_obj *o = &c->textures[i]; if (o == skip || !arena_held(o)) continue; end = o->arena_off + o->arena_bytes; }
+        else end = arena_retired[i - GL2_MAX_TEXTURES].off + arena_retired[i - GL2_MAX_TEXTURES].bytes;
+        end = (end + 127u) & ~127u;
+        if (end < best && arena_free(c, skip, end, bytes)) best = end;
+    }
+    if (best == UINT32_MAX) return -1;
+    *out = best;
+    return 0;
+}
+static void arena_high_water(gl2_ctx *c, const gl2_texture_obj *t) { if (t->arena_off + t->arena_bytes > c->texture_arena_used) c->texture_arena_used = t->arena_off + t->arena_bytes; }
+static int derived_drop(gl2_ctx *c, int keep);
+/* A full arena may be full of retired blocks (storage freed while the GPU could still sample
+ * it): in a running game the GPU is seldom idle when a texture is allocated, so they linger
+ * (2.6 MB in Clash of Clans' battles) and an allocation failed with them in the way. Wait for
+ * the GPU (when the backend can: nothing recorded in an open frame) and let them go. */
+static int arena_reclaim(gl2_ctx *c) {
+    if (!c->texture_gpu_wait || (!arena_nretired && !c->texture_gpu_refs)) return -1;
+    if (c->texture_gpu_wait(c->texture_gpu_wait_user)) return -1;
+    arena_nretired = 0;
+    if (c->texture_gpu_refs) { for (uint32_t i = 0; i < GL2_MAX_TEXTURES; ++i) c->textures[i].gpu_ref = 0; c->texture_gpu_refs = 0; }
+    ++c->arena_reclaims;
+    return 0;
+}
 static int tex_reserve(gl2_ctx *c, gl2_texture_obj *t, uint32_t bytes) {
     bytes = (bytes + 127u) & ~127u;
-    if (t->arena_bytes >= bytes) return 0;
-    int others = 0;
-    for (uint32_t i = 0; i < GL2_MAX_TEXTURES; ++i) if (&c->textures[i] != t && c->textures[i].defined) others = 1;
-    if (!others && !c->texture_gpu_refs) { c->texture_arena_used = 0; for (uint32_t i = 0; i < GL2_MAX_TEXTURES; ++i) c->textures[i].arena_bytes = 0; }
-    if (bytes > GL2_TEXTURE_ARENA_BYTES - c->texture_arena_used) return -1;
-    t->arena_off = c->texture_arena_used; t->arena_bytes = bytes; c->texture_arena_used += bytes;
+    /* its own block, if big enough and no other texture took it meanwhile (a deleted object's
+     * block is free for others; the object can come back under a new name) */
+    if (t->arena_bytes >= bytes && arena_free(c, t, t->arena_off, t->arena_bytes)) { t->arena_bytes = bytes; return 0; }   /* the tail is free again */
+    uint32_t off;
+    t->arena_bytes = 0;   /* its old contents are being replaced (tex_write_blocked / tex_fresh_storage ran) */
+    if (arena_find(c, t, bytes, &off) && (arena_reclaim(c) || arena_find(c, t, bytes, &off))) {
+        /* full (after reclaiming what the GPU no longer reads): the channel copies are a cache,
+         * drop them (not t itself if it is one) and retry */
+        int keep = -1;
+        for (uint32_t i = 0; i < GL2_DERIVED_SLOTS; ++i) if (c->derived[i].src && c->derived[i].name == t->name) keep = (int)i;
+        while (derived_drop(c, keep)) {}
+        if (arena_find(c, t, bytes, &off)) return -1;
+    }
+    t->arena_off = off; t->arena_bytes = bytes; arena_high_water(c, t);
+    return 0;
+}
+static uint32_t chain_bytes(uint32_t w, uint32_t h, uint32_t storage);
+void glDeleteTextures(gl2_ctx *c, int n, const uint32_t *names);
+/* channel copies (gl2_texture_derived): their total size, and dropping the least recently used
+ * one other than slot `keep` (1 if one went) */
+static uint32_t derived_total(gl2_ctx *c) {
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < GL2_DERIVED_SLOTS; ++i) { const gl2_texture_obj *d = c->derived[i].src ? named(c, c->derived[i].name) : 0; if (d) n += d->arena_bytes; }
+    return n;
+}
+static int derived_drop(gl2_ctx *c, int keep) {
+    int lru = -1;
+    for (uint32_t i = 0; i < GL2_DERIVED_SLOTS; ++i)
+        if ((int)i != keep && c->derived[i].src && (lru < 0 || c->derived[i].last < c->derived[lru].last)) lru = (int)i;
+    if (lru < 0) return 0;
+    uint32_t name = c->derived[lru].name;
+    c->derived[lru].src = c->derived[lru].name = c->derived[lru].ch = c->derived[lru].version = 0;
+    if (name) glDeleteTextures(c, 1, &name);   /* storage the GPU may still read stays held until it is idle */
+    return 1;
+}
+/* Room for the whole mip chain before a level above 0 is written: move the texture (level 0 is
+ * copied) when its block holds level 0 only. */
+static int tex_grow(gl2_ctx *c, gl2_texture_obj *t) {
+    uint32_t need = (chain_bytes(t->width ? t->width : t->size, t->height ? t->height : t->size, t->storage) + 127u) & ~127u, off;
+    if (t->arena_bytes >= need) return 0;
+    if (arena_find(c, 0, need, &off)) return -1;   /* its current block counts as in use: level 0 is copied from it */
+    uint32_t old = t->arena_off, oldn = t->arena_bytes;
+    if (t->gpu_ref && arena_retire(c, old, oldn)) return -1;
+    for (uint32_t i = 0; i < oldn; ++i) c->texture_cpu[off + i] = c->texture_cpu[old + i];
+    t->arena_off = off; t->arena_bytes = need; arena_high_water(c, t);
     return 0;
 }
 static uint32_t storage_bytes(uint32_t storage);
@@ -370,6 +477,7 @@ static void upload(gl2_ctx *c, gl2_texture_obj *t, uint32_t level, uint32_t base
 }
 static int sync_image(gl2_ctx *c, gl2_texture_obj *t) {
     uint32_t off = slot_offset(c, t);
+    ++t->version;   /* every write of the pixels ends here: derived copies go stale */
     if (c->texture_sync && c->texture_sync(c->texture_sync_user, c->texture_cpu + off, c->texture_va + off, defined_bytes(t))) {
         t->defined = 0; terr(c, GL_INVALID_OPERATION); return -1;
     }
@@ -392,6 +500,38 @@ static int source_range(gl2_ctx *c, uint32_t w, uint32_t h, uint32_t bpp, const 
     if (pixels && (uintptr_t)pixels>UINTPTR_MAX-*bytes) { terr(c, GL_INVALID_VALUE); return -1; }
     return 0;
 }
+void gl2_texture_npot_scratch(gl2_ctx *c, void *buf, uint32_t bytes) { c->npot_scratch = (uint8_t *)buf; c->npot_scratch_bytes = buf ? bytes : 0; }
+static uint32_t pot_up(uint32_t v) { uint32_t p = 8; while (p < v && p < GL2_MAX_TEXTURE_SIZE) p <<= 1; return p; }
+/* Resample a w x h source (rows padded to the unpack alignment) to pw x ph, tightly packed.
+ * Byte formats are filtered bilinearly (texel centres line up, edges clamp); packed 16-bit
+ * formats take the nearest texel. */
+static void npot_resample(const uint8_t *src, uint32_t w, uint32_t h, uint32_t pitch, uint32_t bpp, uint32_t type,
+                          uint8_t *dst, uint32_t pw, uint32_t ph) {
+    for (uint32_t y = 0; y < ph; ++y) {
+        uint32_t fy = (uint32_t)(((uint64_t)(2u * y + 1u) * h * 256u) / (2u * ph));   /* source y * 256, + 0.5 texel */
+        fy = fy >= 128u ? fy - 128u : 0u;
+        uint32_t y0 = fy >> 8, wy = fy & 255u, y1 = y0 + 1u < h ? y0 + 1u : y0;
+        if (y0 >= h) { y0 = y1 = h - 1u; wy = 0; }
+        for (uint32_t x = 0; x < pw; ++x) {
+            uint32_t fx = (uint32_t)(((uint64_t)(2u * x + 1u) * w * 256u) / (2u * pw));
+            fx = fx >= 128u ? fx - 128u : 0u;
+            uint32_t x0 = fx >> 8, wx = fx & 255u, x1 = x0 + 1u < w ? x0 + 1u : x0;
+            if (x0 >= w) { x0 = x1 = w - 1u; wx = 0; }
+            uint8_t *d = dst + ((uint32_t)y * pw + x) * bpp;
+            if (type != GL_UNSIGNED_BYTE) {
+                const uint8_t *s0 = src + (uint32_t)(wy < 128u ? y0 : y1) * pitch + (uint32_t)(wx < 128u ? x0 : x1) * bpp;
+                for (uint32_t k = 0; k < bpp; ++k) d[k] = s0[k];
+                continue;
+            }
+            const uint8_t *a = src + (uint32_t)y0 * pitch + (uint32_t)x0 * bpp, *b = src + (uint32_t)y0 * pitch + (uint32_t)x1 * bpp;
+            const uint8_t *cc = src + (uint32_t)y1 * pitch + (uint32_t)x0 * bpp, *dd = src + (uint32_t)y1 * pitch + (uint32_t)x1 * bpp;
+            for (uint32_t k = 0; k < bpp; ++k) {
+                uint32_t top = a[k] * (256u - wx) + b[k] * wx, bot = cc[k] * (256u - wx) + dd[k] * wx;
+                d[k] = (uint8_t)((top * (256u - wy) + bot * wy + 32768u) >> 16);
+            }
+        }
+    }
+}
 void glTexImage2D(gl2_ctx *c, uint32_t target, int level, int internalformat, int w, int h, int border, uint32_t format, uint32_t type, const void *pixels) {
     gl2_texture_obj *t=bound(c,target); if (!t) return;
     if (!valid_format((uint32_t)internalformat)) { terr(c, GL_INVALID_VALUE); return; }
@@ -402,6 +542,19 @@ void glTexImage2D(gl2_ctx *c, uint32_t target, int level, int internalformat, in
     if (source_range(c,(uint32_t)w,(uint32_t)h,bpp,pixels,&bytes)) return;
     if (level == 0) tex_fresh_storage(c,t);
     if (tex_write_blocked(c,t)) { terr(c, GL_INVALID_OPERATION); return; }
+    if (level == 0 && w > 0 && h > 0 && (((uint32_t)w & ((uint32_t)w - 1u)) || ((uint32_t)h & ((uint32_t)h - 1u)) ||
+                                       w > GL2_MAX_TEXTURE_SIZE || h > GL2_MAX_TEXTURE_SIZE) && !(w <= 4 && w == h)) {
+        /* NPOT (or oversized): resample to a power of two the MBX can sample */
+        uint32_t pw = pot_up((uint32_t)w), ph = pot_up((uint32_t)h), need = pw * ph * bpp;
+        if (!c->npot_scratch || need > c->npot_scratch_bytes) { terr(c, GL_INVALID_VALUE); return; }
+        if (pixels) {
+            uint32_t pitch = ((uint32_t)w * bpp + c->unpack_alignment - 1u) & ~(c->unpack_alignment - 1u);
+            npot_resample((const uint8_t *)pixels, (uint32_t)w, (uint32_t)h, pitch, bpp, type, c->npot_scratch, pw, ph);
+            pixels = c->npot_scratch;
+        }
+        w = (int)pw; h = (int)ph; bytes = need;
+        if (c->unpack_alignment > 1u && (pw * bpp) % c->unpack_alignment) { terr(c, GL_INVALID_VALUE); return; }
+    }
     if (level == 0) {
         uint8_t up[8 * 8 * 4];
         if ((w == 1 || w == 2 || w == 4) && w == h) {
@@ -421,7 +574,7 @@ void glTexImage2D(gl2_ctx *c, uint32_t target, int level, int internalformat, in
         gl2_invalidate_state_cache(c);
         uint32_t storage=storage_for(format,type);
         uint32_t out_bytes=(uint32_t)w*(uint32_t)h*storage_bytes(storage);
-        if (tex_reserve(c,t,chain_bytes((uint32_t)w,(uint32_t)h,storage))) { terr(c, GL_OUT_OF_MEMORY); return; }
+        if (tex_reserve(c,t,(uint32_t)w*(uint32_t)h*storage_bytes(storage))) { terr(c, GL_OUT_OF_MEMORY); return; }   /* level 0; tex_grow adds mips */
         uint32_t base=slot_offset(c,t);
         pixels=stage_alias(c,t,base,pixels,bytes,out_bytes);
         t->width=(uint32_t)w; t->height=(uint32_t)h; t->size=(uint32_t)(w>h?w:h);
@@ -438,6 +591,8 @@ void glTexImage2D(gl2_ctx *c, uint32_t target, int level, int internalformat, in
     uint32_t ew=level_w(t,(uint32_t)level), eh=level_h(t,(uint32_t)level);
     if (!ew || !eh || w != (int)ew || h != (int)eh) { terr(c, GL_INVALID_VALUE); return; }
     if (storage_for(format,type) != t->storage) { terr(c, GL_INVALID_OPERATION); return; }
+    if (tex_write_blocked(c,t)) { terr(c, GL_INVALID_OPERATION); return; }
+    if (tex_grow(c,t)) { terr(c, GL_OUT_OF_MEMORY); return; }
     gl2_invalidate_state_cache(c);
     uint32_t base=slot_offset(c,t)+level_offset(t,(uint32_t)level);
     pixels=stage_alias(c,t,base,pixels,bytes,level_bytes(t,(uint32_t)level));
@@ -460,7 +615,7 @@ void glCompressedTexImage2D(gl2_ctx *c, uint32_t target, int level, uint32_t int
     if (level == 0) {
         if (w<8 || w>GL2_MAX_TEXTURE_SIZE || w!=h || (w&(w-1))) { terr(c, GL_INVALID_VALUE); return; }
         gl2_invalidate_state_cache(c);
-        if (tex_reserve(c,t,chain_bytes((uint32_t)w,(uint32_t)w,storage))) { terr(c, GL_OUT_OF_MEMORY); return; }
+        if (tex_reserve(c,t,expected_bytes)) { terr(c, GL_OUT_OF_MEMORY); return; }   /* level 0; tex_grow adds mips */
         uint32_t base=slot_offset(c,t);
         data=stage_alias(c,t,base,data,expected_bytes,expected_bytes);
         t->width=t->height=t->size=(uint32_t)w; t->log2size=0; t->format=internalformat; t->storage=storage; t->level_mask=1; t->mip_complete=0;
@@ -476,6 +631,7 @@ void glCompressedTexImage2D(gl2_ctx *c, uint32_t target, int level, uint32_t int
     uint32_t expected=t->size>>level;
     if (!expected || w!=(int)expected || h!=(int)expected) { terr(c, GL_INVALID_VALUE); return; }
     if (storage != t->storage) { terr(c, GL_INVALID_OPERATION); return; }
+    if (tex_grow(c,t)) { terr(c, GL_OUT_OF_MEMORY); return; }
     gl2_invalidate_state_cache(c);
     uint32_t base=slot_offset(c,t)+level_offset(t,(uint32_t)level);
     data=stage_alias(c,t,base,data,expected_bytes,expected_bytes);
@@ -507,6 +663,7 @@ void glGenerateMipmap(gl2_ctx *c, uint32_t target) {
     gl2_texture_obj *t=bound(c,target); if (!t) return;
     if (!t->defined || (t->storage&(GL2_TEX_PVRTC4_RGB|GL2_TEX_PVRTC4_RGBA))) { terr(c, GL_INVALID_OPERATION); return; }
     if (tex_write_blocked(c,t)) { terr(c, GL_INVALID_OPERATION); return; }
+    if (tex_grow(c,t)) { terr(c, GL_OUT_OF_MEMORY); return; }
     gl2_invalidate_state_cache(c); gl2_soft_cache_flush();
     uint32_t slot=slot_offset(c,t);
     for (uint32_t level=1; level<=t->log2size; ++level) {
@@ -637,4 +794,114 @@ int gl2_texture_store_argb(gl2_ctx *c, gl2_texture_obj *t, int dx, int dy, int w
     { extern uint32_t gl2_nano_fdbg[8]; uint32_t s = 0; const volatile uint32_t *q = (const volatile uint32_t *)dst; for (uint32_t i = 0; i < output / 4; ++i) s += q[i] & 0xffffffu; gl2_nano_fdbg[7] = s; }
 #endif
     return sync_image(c, t);
+}
+
+/* ---- derived channel textures (multi-pass channel factors, gl2fmp.inc) --------------------------
+ * A copy of texture `name` with channel ch (0 r, 1 g, 2 b) in all four channels, same size, storage
+ * and mip chain. Every texel transforms on its own, so the twiddled layout needs no decoding. */
+static uint32_t derive_texel(uint32_t v, uint32_t storage, uint32_t ch) {
+    uint32_t rgba = storage == GL2_TEX_ARGB8888 ? v : native_to_rgba(v, storage);
+    uint32_t x;
+    if ((ch & 255u) == 3u)   /* weighted r + g + b, weights in 1/255 (bytes 1..3 of ch) */
+        x = ((ch >> 8 & 255u) * (rgba >> 16 & 255u) + (ch >> 16 & 255u) * (rgba >> 8 & 255u) + (ch >> 24) * (rgba & 255u) + 127u) / 255u;
+    else x = rgba >> (16u - 8u * ch) & 255u;
+    if (x > 255u) x = 255u;
+    uint32_t out = x << 24 | x << 16 | x << 8 | x;
+    return storage == GL2_TEX_ARGB8888 ? out : native_pixel(out, storage == GL2_TEX_RGB565 ? GL2_TEX_ARGB4444 : storage);
+}
+/* Texture memory in use (blocks held, retired ones included), of that the channel copies, and the
+ * largest free run: for an app's periodic report. */
+void gl2_texture_stats(gl2_ctx *c, uint32_t *used, uint32_t *derived, uint32_t *largest_free) {
+    uint32_t u = 0, best = 0, off;
+    for (uint32_t i = 0; i < GL2_MAX_TEXTURES; ++i) if (arena_held(&c->textures[i])) u += c->textures[i].arena_bytes;
+    for (uint32_t i = 0; i < arena_nretired; ++i) u += arena_retired[i].bytes;
+    for (uint32_t step = GL2_TEXTURE_ARENA_BYTES; step >= 4096u; step /= 2u)   /* largest power-of-two run that fits */
+        if (!arena_find(c, 0, step, &off)) { best = step; break; }
+    if (used) *used = u;
+    if (derived) *derived = derived_total(c);
+    if (largest_free) *largest_free = best;
+}
+/* Texture arena map for diagnostics: one line per block in use (and retired blocks). */
+void gl2_texture_report(gl2_ctx *c, void (*line)(const char *)) {
+    static const char hex[] = "0123456789abcdef";
+    char b[96];
+    for (uint32_t i = 0; i < GL2_MAX_TEXTURES + arena_nretired; ++i) {
+        uint32_t v[7];
+        if (i < GL2_MAX_TEXTURES) {
+            const gl2_texture_obj *o = &c->textures[i]; if (!o->arena_bytes) continue;
+            v[0] = o->name; v[1] = o->arena_off; v[2] = o->arena_bytes; v[3] = o->width; v[4] = o->height; v[5] = o->storage; v[6] = o->reserved | o->defined << 1 | (o->gpu_ref ? 4u : 0u);
+        } else { v[0] = 0xffffffffu; v[1] = arena_retired[i - GL2_MAX_TEXTURES].off; v[2] = arena_retired[i - GL2_MAX_TEXTURES].bytes; v[3] = v[4] = v[5] = 0; v[6] = 8; }
+        uint32_t k = 0;
+        for (uint32_t f = 0; f < 7; ++f) { for (int s = 28; s >= 0; s -= 4) b[k++] = hex[v[f] >> s & 15u]; b[k++] = ' '; }
+        b[k] = 0; line(b);
+    }
+}
+extern uint32_t (*gl2_prof_clock)(void);
+uint32_t gl2_derived_builds, gl2_derived_us;   /* copies made; microseconds converting them (with gl2_prof_clock) */   /* channel copies made (each converts a whole texture on the CPU) */
+uint32_t gl2_texture_derived(gl2_ctx *c, uint32_t name, uint32_t ch) {
+    gl2_texture_obj *t = named(c, name);
+    if (!t || !t->defined || ((ch & 255u) != 3u && ch > 2u) || (t->storage & (GL2_TEX_PVRTC4_RGB | GL2_TEX_PVRTC4_RGBA))) return 0;
+    uint32_t slot = 0, empty = 0;
+    for (uint32_t i = 0; i < GL2_DERIVED_SLOTS; ++i) {
+        if (c->derived[i].src == name && c->derived[i].ch == ch) {
+            gl2_texture_obj *d = named(c, c->derived[i].name);
+            c->derived[i].last = ++c->derived_clock;
+            if (d && d->defined && c->derived[i].version == t->version) return c->derived[i].name;
+            slot = i; goto build;
+        }
+        if (!c->derived[i].src) { slot = i; empty = 1; }
+    }
+    if (!empty)   /* table full: the least recently used copy goes */
+        for (uint32_t i = 1; i < GL2_DERIVED_SLOTS; ++i) if (c->derived[i].last < c->derived[slot].last) slot = i;
+build:;
+    uint32_t dn = c->derived[slot].name;
+    gl2_texture_obj *d = dn ? named(c, dn) : 0;
+    if (!d) { glGenTextures(c, 1, &dn); d = named(c, dn); if (!d) { c->err_aux = 0xd1; return 0; } }
+    /* 565 has no alpha: its copy is 4444 */
+    uint32_t storage = t->storage == GL2_TEX_RGB565 ? GL2_TEX_ARGB4444 : t->storage;
+    /* the old copy may still be read by queued GPU work: new storage for the new one (the old
+     * block stays in use until the GPU is idle) */
+    d->defined = 0;
+    {   /* within the budget: this slot's old copy (if counted) is being replaced */
+        uint32_t own = c->derived[slot].src ? d->arena_bytes : 0;
+        while (derived_total(c) - own + t->arena_bytes > GL2_DERIVED_BUDGET && derived_drop(c, (int)slot)) {}
+    }
+    tex_fresh_storage(c, d);
+    if (tex_write_blocked(c, d)) { c->err_aux = 0xd2; return 0; }   /* err_aux: why a channel copy failed */
+    if (tex_reserve(c, d, t->arena_bytes)) { c->err_aux = 0xd3u | (t->arena_bytes >> 10) << 8 | (c->texture_arena_used >> 16) << 20; return 0; }   /* KB wanted, 64 KB used */
+    d->width = t->width; d->height = t->height; d->size = t->size;
+    d->log2w = t->log2w; d->log2h = t->log2h; d->log2size = t->log2size;
+    d->format = GL_RGBA; d->storage = storage; d->level_mask = t->level_mask; d->mip_complete = t->mip_complete;
+    d->min_filter = t->min_filter; d->mag_filter = t->mag_filter; d->wrap_s = t->wrap_s; d->wrap_t = t->wrap_t;
+    const uint32_t bytes = storage_bytes(storage), n = t->arena_bytes / bytes;
+    const uint8_t *src = c->texture_cpu + slot_offset(c, t);
+    uint8_t *dst = c->texture_cpu + slot_offset(c, d);
+    if (t->storage == GL2_TEX_ARGB4444) {
+        /* 16-bit fast path, same values as derive_texel without its per-texel divisions (the
+         * Cortex-A5 divides in software: a 1024x1024 copy took a second): a channel is its
+         * nibble in all four, the weighted sum comes from a table over r, g, b nibbles */
+        static uint16_t lut[4096]; static uint32_t lut_ch = 0xffffffffu;
+        if ((ch & 255u) == 3u && lut_ch != ch) {
+            for (uint32_t k = 0; k < 4096u; ++k) lut[k] = (uint16_t)(derive_texel(0xf000u | k, GL2_TEX_ARGB4444, ch));
+            lut_ch = ch;
+        }
+        /* texture memory is uncached (Strongly-ordered): two texels per 32-bit access, half the bus
+         * transactions of halfword loads and stores (arena blocks are 128-byte aligned, n is even) */
+        const texture_word *sp = (const texture_word *)src; texture_word *dp = (texture_word *)dst;
+        const uint32_t nw = n / 2u;
+        uint32_t t0 = gl2_prof_clock ? gl2_prof_clock() : 0;
+        if ((ch & 255u) == 3u) for (uint32_t i = 0; i < nw; ++i) { uint32_t v = sp[i]; dp[i] = lut[v & 0xfffu] | (uint32_t)lut[v >> 16 & 0xfffu] << 16; }
+        else { uint32_t sh = 8u - 4u * ch; for (uint32_t i = 0; i < nw; ++i) { uint32_t v = sp[i]; dp[i] = (v >> sh & 15u) * 0x1111u | ((v >> (16u + sh) & 15u) * 0x1111u) << 16; } }
+        if (gl2_prof_clock) gl2_derived_us += gl2_prof_clock() - t0;
+    } else
+    for (uint32_t i = 0; i < n; ++i) {
+        if (bytes == 4u) ((texture_word *)dst)[i] = derive_texel(((const texture_word *)src)[i], t->storage, ch);
+        else ((texture_half *)dst)[i] = (uint16_t)derive_texel(((const texture_half *)src)[i], t->storage, ch);
+    }
+    d->defined = 0; d->used = 1;
+    if (sync_image(c, d)) { c->err_aux = 0xd4; return 0; }
+    d->defined = 1;
+    c->derived[slot].src = name; c->derived[slot].ch = ch; c->derived[slot].version = t->version; c->derived[slot].name = dn; c->derived[slot].last = ++c->derived_clock;
+    ++gl2_derived_builds;
+    return dn;
 }
